@@ -27,12 +27,16 @@ public sealed class EmojiInteractionTests
         public List<ExternalInputTarget?> Targets { get; } = [];
         public ExternalInputTarget? TargetToCapture { get; set; } = new(new IntPtr(42), 42, new IntPtr(43));
         public bool Succeed { get; set; } = true;
+        public TaskCompletionSource<EmojiInputResult>? Completion { get; set; }
+        public bool CanRestore { get; set; } = true;
+        public bool CanRestorePanel(ExternalInputTarget? target) => CanRestore;
         public ExternalInputTarget? CaptureTarget() => TargetToCapture;
-        public Task<bool> InsertAsync(ExternalInputTarget? target, string text, CancellationToken cancellationToken)
+        public Task<EmojiInputResult> InsertAsync(ExternalInputTarget? target, string text, CancellationToken cancellationToken)
         {
             Sent.Add(text);
             Targets.Add(target);
-            return Task.FromResult(Succeed && target is not null);
+            return Completion?.Task ?? Task.FromResult(target is null ? EmojiInputResult.TargetUnavailable
+                : Succeed ? EmojiInputResult.Inserted : EmojiInputResult.Rejected);
         }
     }
     private sealed class Fixture : IDisposable
@@ -52,12 +56,13 @@ public sealed class EmojiInteractionTests
         }
         public FakeInput Input { get; } = new();
         public AppStrings Strings { get; }
-        public Fixture(bool keepOpen = false, EmojiCandidateStyle style = EmojiCandidateStyle.List, string language = "zh-Hans")
+        public Fixture(bool keepOpen = false, EmojiCandidateStyle style = EmojiCandidateStyle.List, string language = "zh-Hans",
+            Task<EmojiIndex>? index = null)
         {
             TestStyles.Ensure();
             var settings = new AppSettings { EmojiKeepOpenAfterInsert = keepOpen, EmojiCandidateStyle = style };
             var strings = Strings = TranslationCatalog.Default.Resolve(language);
-            Emoji = new(strings, settings, Index, new EmojiHistoryStore(DirectoryPath), new EmojiImageCache());
+            Emoji = new(strings, settings, index ?? Index, new EmojiHistoryStore(DirectoryPath), new EmojiImageCache());
             Main = new(strings, [SearchMode.Emoji(strings.EmojiMode), SearchMode.WebSearch(strings.WebSearchMode, "https://example.com?q={0}")], _ => { }, emoji: Emoji);
             Window = new MainWindow { DataContext = Main };
             Window.AttachEmojiInput(Input);
@@ -308,6 +313,134 @@ public sealed class EmojiInteractionTests
     }
 
     [AvaloniaFact]
+    public async Task EnterDuringSearchWaitsForThatQueryOnce()
+    {
+        var index = new TaskCompletionSource<EmojiIndex>();
+        using var f = new Fixture(index: index.Task);
+        f.Main.Query = "dianzan";
+        f.Window.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, "\r");
+        f.Window.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, "\r");
+        Assert.True(f.Window.IsEmojiInputBusy);
+        Assert.True(f.Window.IsVisible);
+        Assert.Empty(f.Input.Sent);
+        index.SetResult(await Index);
+        for (var i = 0; i < 300 && f.Window.IsEmojiInputBusy; ++i)
+            await Task.Delay(10);
+        Assert.Equal("👍", Assert.Single(f.Input.Sent));
+        Assert.False(f.Window.IsVisible);
+    }
+
+    [AvaloniaFact]
+    public async Task EnterDuringSearchNeverCommitsANewerQuery()
+    {
+        var index = new TaskCompletionSource<EmojiIndex>();
+        using var f = new Fixture(index: index.Task);
+        f.Main.Query = "heart";
+        var insertion = f.Window.InsertEmojiAsync();
+        f.Main.Query = "dianzan";
+        index.SetResult(await Index);
+        await insertion;
+        await Ready(f, "dianzan");
+        Assert.Empty(f.Input.Sent);
+        Assert.True(f.Window.IsVisible);
+    }
+
+    [AvaloniaFact]
+    public async Task PanelStaysVisibleWhileWaitingAndFailureDoesNotLoseSelection()
+    {
+        using var f = new Fixture();
+        await Ready(f, "heart");
+        f.Emoji.SelectedIndex = 1;
+        var selected = f.Emoji.Selected;
+        var completion = f.Input.Completion = new();
+        var insertion = f.Window.InsertEmojiAsync();
+        Assert.True(f.Window.IsVisible);
+        Assert.True(f.Main.IsEmojiPopupOpen);
+        await f.Window.InsertEmojiAsync();
+        Assert.Single(f.Input.Sent);
+        completion.SetResult(EmojiInputResult.Rejected);
+        await insertion;
+        Assert.True(f.Window.IsVisible);
+        Assert.Equal(selected, f.Emoji.Selected);
+        Assert.Equal(f.Strings.Emoji.InputFailed, f.Emoji.Status);
+        Assert.Empty(new EmojiHistoryStore(f.DirectoryPath).Snapshot());
+    }
+
+    [AvaloniaFact]
+    public async Task SuccessfulRetryClearsFailureAndOnlyRecordsTheCommittedEmoji()
+    {
+        using var f = new Fixture(keepOpen: true);
+        await Ready(f, "dianzan");
+        f.Input.Succeed = false;
+        await f.Window.InsertEmojiAsync();
+        Assert.Equal(f.Strings.Emoji.InputFailed, f.Emoji.Status);
+        f.Input.Succeed = true;
+        await f.Window.InsertEmojiAsync();
+        Assert.Empty(f.Emoji.Status);
+        Assert.Equal(1, Assert.Single(new EmojiHistoryStore(f.DirectoryPath).Snapshot()).Count);
+    }
+
+    [AvaloniaFact]
+    public async Task EditingDuringReleaseWaitInvalidatesThePendingInsertion()
+    {
+        using var f = new Fixture();
+        await Ready(f, "heart");
+        var pending = f.Input.Completion = new();
+        var insertion = f.Window.InsertEmojiAsync();
+        f.Main.Query = "fire";
+        pending.SetResult(EmojiInputResult.Inserted);
+        await insertion;
+        await Ready(f, "fire");
+        Assert.True(f.Window.IsVisible);
+        Assert.Empty(new EmojiHistoryStore(f.DirectoryPath).Snapshot());
+    }
+
+    [AvaloniaFact]
+    public async Task SwitchingModesDuringSearchCancelsTheQueuedEnter()
+    {
+        var index = new TaskCompletionSource<EmojiIndex>();
+        using var f = new Fixture(index: index.Task);
+        f.Main.Query = "heart";
+        var insertion = f.Window.InsertEmojiAsync();
+        f.Main.CycleMode();
+        index.SetResult(await Index);
+        await insertion;
+        Assert.Empty(f.Input.Sent);
+        Assert.True(f.Window.IsVisible);
+        Assert.False(f.Main.IsEmojiPopupOpen);
+    }
+
+    [AvaloniaFact]
+    public async Task UserSwitchingWindowsDuringTransferDoesNotReactivateThePicker()
+    {
+        using var f = new Fixture(keepOpen: true);
+        await Ready(f, "heart");
+        f.Input.CanRestore = false;
+        await f.Window.InsertEmojiAsync();
+        Assert.False(f.Window.IsVisible);
+    }
+
+    [AvaloniaFact]
+    public async Task ReopenedSessionCanInsertBeforeCancelledSessionCompletes()
+    {
+        using var f = new Fixture(keepOpen: true);
+        await Ready(f, "heart");
+        var old = f.Input.Completion = new();
+        var pending = f.Window.InsertEmojiAsync();
+        f.Window.HideToTray();
+        f.Input.Completion = null;
+        f.Window.ShowFromTray();
+        await Ready(f, "dianzan");
+        await f.Window.InsertEmojiAsync();
+        old.SetResult(EmojiInputResult.Rejected);
+        await pending;
+        Assert.Equal(2, f.Input.Sent.Count);
+        Assert.Equal("👍", f.Input.Sent.Last());
+        Assert.NotEqual(f.Strings.Emoji.InputFailed, f.Emoji.Status);
+        Assert.True(f.Window.IsVisible);
+    }
+
+    [AvaloniaFact]
     public async Task RefocusingVisiblePanelAndContinuousInputPreserveOriginalTarget()
     {
         using var f = new Fixture(keepOpen: true);
@@ -344,7 +477,7 @@ public sealed class EmojiInteractionTests
         await f.Window.InsertEmojiAsync();
         Assert.Null(Assert.Single(f.Input.Targets));
         Assert.True(f.Window.IsVisible);
-        Assert.NotEmpty(f.Emoji.Status);
+        Assert.Equal(f.Strings.Emoji.TargetUnavailable, f.Emoji.Status);
     }
 
     [AvaloniaFact]

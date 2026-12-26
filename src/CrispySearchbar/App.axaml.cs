@@ -254,7 +254,7 @@ public partial class App : Application
     {
         if (_mainWindow is null || _viewModel is null)
             return;
-        if (_mainWindow.IsVisible && _viewModel.IsEmojiMode)
+        if (_mainWindow.IsVisible && _mainWindow.IsActive && _viewModel.IsEmojiMode)
         {
             _mainWindow.HideToTray();
             return;

@@ -42,7 +42,8 @@ Read this in other languages: **简体中文**, [English](README.en-US.md)
 按 **Win+.** 直接呼出，或通过 Tab 切换到 Emoji。支持英文、中文、全拼、首字母与有限错拼，例如 `smile`、`weixiao`、`wx`、`点赞`、`dz`。↑/↓ 选择，Enter 或点击输入原应用；默认输入后关闭，可在设置中开启连续输入。
 
 - `Alt+↓` 选择肤色变体，Enter 确认，Esc 返回；默认肤色可配置。
-- `Ctrl+Shift+C` 复制 Emoji；默认直接 Unicode 输入不修改剪贴板。特殊应用或管理员窗口可使用复制后手动粘贴。
+- 输入前请先把光标放在目标位置。搜索尚未结束时按 Enter 会等待当前结果，更改查询或切换模式会取消这次输入。
+- 普通输入不会修改剪贴板。若原窗口已关闭或焦点发生变化，请在目标位置重新呼出面板。若应用限制外部输入，可用 `Ctrl+Shift+C` 复制后粘贴。
 - 最近使用记录保存在 `%LOCALAPPDATA%\CrispySearchbar\emoji-history.json`，不记录查询或目标窗口。
 - 内嵌 Unicode Emoji 17.0、CLDR 48 与 Twemoji 17.0.3，离线可用。预览图案与目标应用实际显示风格可能不同。
 - 数据更新：用 `python -m pip install --require-hashes -r scripts/emoji-requirements.txt` 安装固定版本生成工具，再执行 `python scripts/generate-emoji.py`；来源锁与 SHA-256 在 `scripts/emoji-sources.lock.json`，产物摘要在 `scripts/emoji-manifest.json`。只有主动更新来源时才使用 `--refresh-lock`。

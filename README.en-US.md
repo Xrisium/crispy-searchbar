@@ -42,7 +42,8 @@ Choose List (default) or Grid under Settings → Appearance → Emoji candidate 
 Press **Win+.** or switch modes with Tab. Search in English, Chinese, full pinyin or initials (for example `smile`, `weixiao`, `wx`, `dianzan`, `dz`), with limited typo tolerance. Select with ↑/↓ and insert with Enter or a click. Enable “Keep Emoji panel open after inserting” for repeated input.
 
 - `Alt+↓` opens skin-tone variants; Enter confirms and Esc returns. The default tone is configurable.
-- `Ctrl+Shift+C` copies the selected Emoji. Normal Unicode insertion leaves the clipboard unchanged; use explicit copy for incompatible or elevated applications.
+- Place the caret in the destination before opening the picker. Enter waits for the current search. Changing the query or switching modes cancels that request.
+- Normal insertion leaves the clipboard unchanged. If the original window closes or focus moves, reopen the picker at the intended location. For applications that restrict external input, use `Ctrl+Shift+C` to copy and then paste.
 - Usage history lives in `%LOCALAPPDATA%\CrispySearchbar\emoji-history.json`; queries and target windows are never recorded.
 - Unicode Emoji 17.0, CLDR 48 and Twemoji 17.0.3 are embedded for offline use. Destination applications choose their own rendering.
 - To regenerate data, install the pinned tool with `python -m pip install --require-hashes -r scripts/emoji-requirements.txt`, then run `python scripts/generate-emoji.py`. Sources and hashes are pinned in `scripts/emoji-sources.lock.json`; output metadata is in `scripts/emoji-manifest.json`. Use `--refresh-lock` only for intentional source updates.

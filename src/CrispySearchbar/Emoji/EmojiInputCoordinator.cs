@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using CrispySearchbar.Platform;
 using CrispySearchbar.ViewModels;
 
@@ -8,54 +9,74 @@ public sealed class EmojiInputCoordinator(IEmojiTextInputService service)
 {
     private ExternalInputTarget? _target;
     private CancellationTokenSource? _pending;
-    public bool IsBusy
-    {
-        get; private set;
-    }
+    public bool IsBusy => _pending is not null;
+
     public void CaptureTarget(bool preserveExisting = false)
     {
         var target = service.CaptureTarget();
-        // Showing an already focused Searchbar must not replace its external target with null.
         if (target is not null || !preserveExisting)
             _target = target;
     }
+
     public void Cancel()
     {
-        _pending?.Cancel();
+        var pending = _pending;
+        _pending = null;
+        pending?.Cancel();
     }
 
-    public async Task InsertAsync(EmojiModeViewModel emoji, Action hideTemporarily, Action restore, Action finish)
+    public async Task InsertAsync(EmojiModeViewModel emoji, Action restore, Action finish)
     {
-        if (IsBusy || emoji.Selected is not { } selected)
+        if (IsBusy || emoji.CommitVariant())
             return;
-        if (emoji.CommitVariant())
-            return;
-        var pending = _pending = new CancellationTokenSource();
-        IsBusy = true;
+
+        using var pending = _pending = new CancellationTokenSource();
+        var target = _target;
         try
         {
-            hideTemporarily();
-            var succeeded = await service.InsertAsync(_target, selected.Entry.Sequence, pending.Token);
+            var selected = await emoji.GetSelectionAsync(pending.Token);
+            if (selected is null || pending.IsCancellationRequested)
+                return;
+
+            // Keep the picker visible and focused until the triggering keys have been released.
+            // Changing the query or selection in the meantime invalidates the pending insertion.
+            void SelectionChanged(object? sender, PropertyChangedEventArgs args)
+            {
+                if (args.PropertyName == nameof(emoji.SelectedIndex) && emoji.Selected != selected
+                    && ReferenceEquals(_pending, pending))
+                    Cancel();
+            }
+
+            EmojiInputResult result;
+            emoji.PropertyChanged += SelectionChanged;
+            try
+            {
+                result = await service.InsertAsync(target, selected.Entry.Sequence, pending.Token);
+            }
+            catch (Exception) { result = EmojiInputResult.Rejected; }
+            finally { emoji.PropertyChanged -= SelectionChanged; }
+
             if (pending.IsCancellationRequested)
                 return;
-            if (succeeded)
-            {
+            if (result == EmojiInputResult.Inserted)
                 await emoji.RecordAsync(selected.Entry.Sequence);
-                if (pending.IsCancellationRequested)
-                    return;
-                if (emoji.KeepOpenAfterInsert)
-                    restore();
-                else
-                    finish();
-            }
-            else
+            if (pending.IsCancellationRequested)
+                return;
+
+            if ((result == EmojiInputResult.Inserted && !emoji.KeepOpenAfterInsert) || !service.CanRestorePanel(target))
             {
-                restore();
-                emoji.ReportInputFailed();
+                finish();
+                return;
             }
+
+            emoji.ReportInputResult(result);
+            restore();
         }
-        catch (OperationCanceledException) { }
-        catch (Exception) { if (!pending.IsCancellationRequested) { restore(); emoji.ReportInputFailed(); } }
-        finally { IsBusy = false; pending.Dispose(); if (ReferenceEquals(_pending, pending)) _pending = null; }
+        catch (OperationCanceledException) when (pending.IsCancellationRequested) { }
+        finally
+        {
+            if (ReferenceEquals(_pending, pending))
+                _pending = null;
+        }
     }
 }

@@ -190,7 +190,6 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         if (index < 0) return false;
         SetMode(index); return true;
     }
-    public void SetWindowVisibility(bool visible) => IsSearchBarVisible = visible;
 
     public bool IsDictionaryMode => CurrentMode.Key == DictionaryModeKey;
 

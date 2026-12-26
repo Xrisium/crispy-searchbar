@@ -7,6 +7,7 @@ using CrispySearchbar.Core.Configuration;
 using CrispySearchbar.Core.Emoji;
 using CrispySearchbar.Core.Localization;
 using CrispySearchbar.Emoji;
+using CrispySearchbar.Platform;
 
 namespace CrispySearchbar.ViewModels;
 
@@ -46,6 +47,7 @@ public sealed class EmojiModeViewModel : INotifyPropertyChanged, IDisposable
     private AppStrings _strings;
     private AppSettings _settings;
     private CancellationTokenSource? _search;
+    private Task _searchTask = Task.CompletedTask;
     private int _version;
     private bool _active;
     private bool _variants;
@@ -143,7 +145,7 @@ public sealed class EmojiModeViewModel : INotifyPropertyChanged, IDisposable
         Changed(nameof(IsGrid));
         Changed(nameof(ShowCategories));
         if (_active)
-            _ = SearchAsync();
+            _searchTask = SearchAsync();
     }
 
     public void Update(string query, bool active)
@@ -165,9 +167,18 @@ public sealed class EmojiModeViewModel : INotifyPropertyChanged, IDisposable
         Changed(nameof(CanShowVariants));
         Changed(nameof(ShowCategories));
         if (active)
-            _ = SearchAsync();
+            _searchTask = SearchAsync();
         else
             Replace([]);
+    }
+
+    // Enter can arrive between clearing the previous results and publishing the new ones.
+    // A later query (even one with identical text) must never inherit that Enter.
+    internal async Task<EmojiCandidateViewModel?> GetSelectionAsync(CancellationToken cancellationToken)
+    {
+        var version = _version;
+        await _searchTask.WaitAsync(cancellationToken);
+        return _active && version == _version ? Selected : null;
     }
 
     private async Task SearchAsync()
@@ -179,7 +190,7 @@ public sealed class EmojiModeViewModel : INotifyPropertyChanged, IDisposable
         Status = _strings.Emoji.Loading;
         try
         {
-            var index = await _indexTask;
+            var index = await _indexTask.WaitAsync(cts.Token);
             cts.Token.ThrowIfCancellationRequested();
             var query = _query;
             var usage = _history.Snapshot();
@@ -326,7 +337,15 @@ public sealed class EmojiModeViewModel : INotifyPropertyChanged, IDisposable
         return true;
     }
     public Task RecordAsync(string sequence) => _history.RecordAsync(sequence);
-    public void ReportInputFailed() => Status = _strings.Emoji.InputFailed;
+    internal void ReportInputResult(EmojiInputResult result) => Status = result switch
+    {
+        EmojiInputResult.Inserted => !IsGrid && !HasQuery ? _strings.Emoji.Recent : "",
+        EmojiInputResult.TargetUnavailable => _strings.Emoji.TargetUnavailable,
+        EmojiInputResult.KeysHeld => _strings.Emoji.KeysHeld,
+        EmojiInputResult.FocusLost => _strings.Emoji.FocusLost,
+        _ => _strings.Emoji.InputFailed,
+    };
+    internal void ReportCopyFailed() => Status = _strings.Emoji.CopyFailed;
     public void ReportCopied() => Status = _strings.Emoji.Copied;
     private void Changed([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new(name));
     public void Dispose()

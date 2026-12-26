@@ -26,7 +26,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _modeKeyHoldTimer;
     private ShortcutCatalog _shortcuts = ShortcutCatalog.Default;
     private ScreenOffset _searchBarOffset = ScreenOffset.Default;
-    private EmojiInputCoordinator _emojiInput = new(new EmojiTextInputService());
+    private EmojiInputCoordinator _emojiInput;
     private bool _allowClose;
     private bool _hideOnEscape = true;
     private bool _modeKeyDown;
@@ -37,6 +37,8 @@ public partial class MainWindow : Window
 
     public MainWindow()
     {
+        _emojiInput = new(new EmojiTextInputService(() =>
+            _shortcuts.TryGetBinding(ShortcutAction.Execute, out var binding) ? binding.Key : null));
         InitializeComponent();
 
         _modeKeyHoldTimer = new DispatcherTimer
@@ -71,7 +73,11 @@ public partial class MainWindow : Window
     public void AttachEmojiInput(IEmojiTextInputService service) => _emojiInput = new(service);
     internal bool IsEmojiInputBusy => _emojiInput.IsBusy;
 
-    public void AllowClose() => _allowClose = true;
+    public void AllowClose()
+    {
+        _emojiInput.Cancel();
+        _allowClose = true;
+    }
 
     /// <summary>
     /// 注入全局滚轮拦截服务；轮盘呼出/关闭时自动启停，确保光标在屏幕任意位置
@@ -139,7 +145,7 @@ public partial class MainWindow : Window
     public void ShowFromTray()
     {
         _emojiInput.Cancel();
-        _emojiInput.CaptureTarget(preserveExisting: IsVisible);
+        _emojiInput.CaptureTarget(preserveExisting: IsVisible && IsActive);
         // 先摆好位置再显示，避免启动瞬间出现在系统默认位置后跳动；
         // 显示后再应用一次，覆盖平台窗口刚创建时可能忽略初始坐标的情况。
         ApplySearchBarPosition();
@@ -266,7 +272,10 @@ public partial class MainWindow : Window
             && (source as ListBoxItem ?? source.FindAncestorOfType<ListBoxItem>()) is { DataContext: EmojiCandidateViewModel candidate }
             && ViewModel.Emoji is { } emoji)
         {
-            emoji.SelectedIndex = emoji.Candidates.IndexOf(candidate);
+            var index = emoji.Candidates.IndexOf(candidate);
+            if (index < 0 || _emojiInput.IsBusy)
+                return;
+            emoji.SelectedIndex = index;
             _ = InsertEmojiAsync();
             e.Handled = true;
         }
@@ -275,23 +284,24 @@ public partial class MainWindow : Window
     private void OnEmojiCopyClick(object? sender, RoutedEventArgs e) => _ = CopyEmojiAsync();
     public async Task CopyEmojiAsync()
     {
-        if (_emojiInput.IsBusy || ViewModel.Emoji?.Selected is not { } selected || Clipboard is not { } clipboard)
+        if (_emojiInput.IsBusy || ViewModel.Emoji is not { } emoji || Clipboard is not { } clipboard)
             return;
         try
         {
+            if (await emoji.GetSelectionAsync(CancellationToken.None) is not { } selected)
+                return;
             await clipboard.SetTextAsync(selected.Entry.Sequence);
-            await ViewModel.Emoji.RecordAsync(selected.Entry.Sequence);
-            ViewModel.Emoji.ReportCopied();
+            await emoji.RecordAsync(selected.Entry.Sequence);
+            emoji.ReportCopied();
         }
-        catch (Exception) { ViewModel.Emoji.ReportInputFailed(); }
+        catch (Exception) { emoji.ReportCopyFailed(); }
     }
     public Task InsertEmojiAsync()
     {
-        if (ViewModel.Emoji is not { } emoji)
+        if (!ViewModel.IsEmojiPopupOpen || ViewModel.Emoji is not { } emoji)
             return Task.CompletedTask;
         return _emojiInput.InsertAsync(emoji,
-            () => { ViewModel.SetWindowVisibility(false); EmojiPopup.IsOpen = false; DictionaryPopup.IsOpen = false; Hide(); },
-            () => { Show(); Activate(); QueryBox.Focus(); ViewModel.SetWindowVisibility(true); EmojiPopup.IsOpen = ViewModel.IsEmojiPopupOpen; },
+            () => { Activate(); QueryBox.Focus(); EmojiPopup.IsOpen = ViewModel.IsEmojiPopupOpen; },
             HideToTray);
     }
 
@@ -315,7 +325,11 @@ public partial class MainWindow : Window
     private void OnDictionaryPopupPointerPressed(object? sender, PointerPressedEventArgs e)
     {
         // 鼠标只是候补：点击浮层后立即把输入焦点还给搜索框。
-        Dispatcher.UIThread.Post(() => QueryBox.Focus(), DispatcherPriority.Input);
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (IsVisible && !_emojiInput.IsBusy)
+                QueryBox.Focus();
+        }, DispatcherPriority.Input);
     }
 
     private void OnModeKeyHoldTimerTick(object? sender, EventArgs e)
@@ -416,6 +430,7 @@ public partial class MainWindow : Window
 
     private void OnModeSwitchKeyDown(KeyEventArgs e)
     {
+        _emojiInput.Cancel();
         e.Handled = true;
         if (_modeKeyDown)
         {

@@ -463,7 +463,7 @@ public sealed class WindowsGlobalHotkeyService : IGlobalHotkeyService
         return result;
     }
 
-    private static uint ToVirtualKey(string key)
+    internal static uint ToVirtualKey(string key)
     {
         if (key.Length == 1 && char.IsAsciiLetterOrDigit(key[0]))
         {

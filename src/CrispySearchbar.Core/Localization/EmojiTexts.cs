@@ -39,6 +39,10 @@ public sealed class EmojiTexts
     {
         get; init;
     }
+    public required string TargetUnavailable { get; init; }
+    public required string KeysHeld { get; init; }
+    public required string FocusLost { get; init; }
+    public required string CopyFailed { get; init; }
     public required string LoadFailed
     {
         get; init;
