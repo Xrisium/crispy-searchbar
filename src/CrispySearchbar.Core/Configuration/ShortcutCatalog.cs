@@ -29,14 +29,11 @@ public sealed class ShortcutCatalog
                 continue;
             }
 
-            bindings[action] = ShortcutParser.TryParse(raw, out var binding)
-                ? binding
-                : ShortcutParser.TryParse(
-                    ShortcutDefaults.GetDefaultValue(action),
-                    out var fallback)
-                    ? fallback
-                    : throw new InvalidOperationException(
-                        $"默认快捷键无效：{ShortcutDefaults.GetDefaultValue(action)}");
+            if (ShortcutParser.TryParse(raw, out var binding)
+                || ShortcutParser.TryParse(ShortcutDefaults.GetDefaultValue(action), out binding))
+            {
+                bindings[action] = binding;
+            }
         }
 
         return new ShortcutCatalog(bindings);

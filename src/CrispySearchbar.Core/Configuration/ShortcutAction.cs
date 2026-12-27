@@ -22,4 +22,8 @@ public enum ShortcutAction
     ShowEmoji,
     EmojiVariants,
     CopyEmoji,
+    ShowWebSearch,
+    ShowWikipedia,
+    ShowAskAi,
+    ShowDictionary,
 }

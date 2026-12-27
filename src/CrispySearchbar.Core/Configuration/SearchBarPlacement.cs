@@ -6,7 +6,7 @@ namespace CrispySearchbar.Core.Configuration;
 public readonly record struct SearchBarPlacement(int X, int Y, bool OverlaysAbove)
 {
     /// <summary>
-    /// 由主显示器工作区、窗口尺寸（DIP）、缩放比例与偏移量计算窗口左上角像素坐标。
+    /// 由目标显示器工作区、窗口尺寸（DIP）、缩放比例与偏移量计算窗口左上角像素坐标。
     /// 计算顺序：工作区中央为基点 → 偏移按缩放比例换算为物理像素 → 整个窗口夹回工作区内。
     /// 工作区比窗口还小时贴工作区左上角，避免 <see cref="Math.Clamp(int, int, int)"/> 上下限翻转。
     /// </summary>

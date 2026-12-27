@@ -72,7 +72,8 @@ public sealed class SettingsWindowViewModel : INotifyPropertyChanged
     private AppSettingsTexts _texts;
     private AppStrings _strings;
     private readonly string _configFilePath;
-    private readonly Func<string, bool>? _globalShortcutProbe;
+    private readonly Func<ShortcutAction, string, bool>? _globalShortcutProbe;
+    private readonly Func<ShortcutAction, string, string?>? _hotkeyWarning;
     private readonly Func<string, bool>? _isCurrentGlobalShortcut;
     private readonly Func<bool, bool>? _startupRegistrationUpdater;
     private readonly Dictionary<string, bool> _globalConflictByProperty = new(StringComparer.Ordinal);
@@ -85,9 +86,10 @@ public sealed class SettingsWindowViewModel : INotifyPropertyChanged
         AppSettings settings,
         AppStrings strings,
         string configFilePath,
-        Func<string, bool>? globalShortcutProbe = null,
+        Func<ShortcutAction, string, bool>? globalShortcutProbe = null,
         Func<string, bool>? isCurrentGlobalShortcut = null,
-        Func<bool, bool>? startupRegistrationUpdater = null)
+        Func<bool, bool>? startupRegistrationUpdater = null,
+        Func<ShortcutAction, string, string?>? hotkeyWarning = null)
     {
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(strings);
@@ -97,6 +99,7 @@ public sealed class SettingsWindowViewModel : INotifyPropertyChanged
         _texts = strings.SettingsTexts;
         _configFilePath = configFilePath;
         _globalShortcutProbe = globalShortcutProbe;
+        _hotkeyWarning = hotkeyWarning;
         _isCurrentGlobalShortcut = isCurrentGlobalShortcut;
         _startupRegistrationUpdater = startupRegistrationUpdater;
         _persistedLaunchAtStartup = settings.LaunchAtStartup;
@@ -223,7 +226,7 @@ public sealed class SettingsWindowViewModel : INotifyPropertyChanged
     public bool TrySave()
     {
         // 先按当前面板各行的值重算快捷键红/黄状态，避免残留旧错误抢占位置。
-        RevalidateShortcuts();
+        ApplyShortcutFeedback();
 
         var invalidField = FindFirstFieldWithError();
         if (invalidField is not null)
@@ -407,6 +410,12 @@ public sealed class SettingsWindowViewModel : INotifyPropertyChanged
                 StringComparison.Ordinal));
             field?.SetWarningFromValidation(_texts.ShortcutGlobalConflictWarning);
         }
+
+        foreach (var field in fields)
+        {
+            if (_hotkeyWarning?.Invoke(field.Action, field.Value) is { } warning)
+                field.SetWarningFromValidation(warning);
+        }
     }
 
     private async void RunGlobalConflictProbe()
@@ -417,16 +426,16 @@ public sealed class SettingsWindowViewModel : INotifyPropertyChanged
         }
 
         var version = ++_globalProbeVersion;
-        foreach (var action in new[] { ShortcutAction.ToggleVisibility, ShortcutAction.ShowEmoji })
+        foreach (var field in CollectShortcutFields().Where(f => ShortcutDefaults.IsGlobal(f.Action)))
         {
-            var propertyName = ShortcutDefaults.GetPropertyName(action);
-            var field = CollectShortcutFields().FirstOrDefault(f => f.Definition.PropertyName == propertyName);
-            if (field is null || field.IsEmpty || _isCurrentGlobalShortcut?.Invoke(field.Value) == true)
+            var propertyName = field.Definition.PropertyName;
+            var candidate = field.Value;
+            if (field.IsEmpty || _isCurrentGlobalShortcut?.Invoke(candidate) == true)
             {
                 _globalConflictByProperty[propertyName] = false;
                 continue;
             }
-            var succeeded = await Task.Run(() => TryProbe(field.Value));
+            var succeeded = await Task.Run(() => TryProbe(field.Action, candidate));
             if (version != _globalProbeVersion)
                 return;
             _globalConflictByProperty[propertyName] = !succeeded;
@@ -434,11 +443,11 @@ public sealed class SettingsWindowViewModel : INotifyPropertyChanged
         ApplyShortcutFeedback();
     }
 
-    private bool TryProbe(string candidate)
+    private bool TryProbe(ShortcutAction action, string candidate)
     {
         try
         {
-            return _globalShortcutProbe?.Invoke(candidate) == true;
+            return _globalShortcutProbe?.Invoke(action, candidate) == true;
         }
         catch
         {

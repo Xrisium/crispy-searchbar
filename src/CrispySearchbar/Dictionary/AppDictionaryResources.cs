@@ -73,18 +73,29 @@ public sealed class AppDictionaryResources
     /// <summary>并行加载两个方向的词典；单个数据源缺失/失败不影响另一个。</summary>
     public async Task<DictionaryLoadResult> LoadAsync(CancellationToken cancellationToken)
     {
-        var cedictTask = Task.Run(() => LoadCedict(), cancellationToken);
-        var ecdictTask = Task.Run(() => LoadEcdict(), cancellationToken);
+        var cedictTask = LoadDirectionAsync(DictionaryQueryDirection.ChineseToEnglish, cancellationToken);
+        var ecdictTask = LoadDirectionAsync(DictionaryQueryDirection.EnglishToChinese, cancellationToken);
         await Task.WhenAll(cedictTask, ecdictTask).ConfigureAwait(false);
 
         return new DictionaryLoadResult(
-            cedictTask.Result.Index,
-            cedictTask.Result.Message,
-            ecdictTask.Result.Index,
-            ecdictTask.Result.Message);
+            cedictTask.Result.CedictIndex, cedictTask.Result.CedictMessage,
+            ecdictTask.Result.EcdictIndex, ecdictTask.Result.EcdictMessage);
     }
 
-    private (CedictIndex? Index, string? Message) LoadCedict()
+    public Task<DictionaryLoadResult> LoadDirectionAsync(DictionaryQueryDirection direction,
+        CancellationToken cancellationToken = default)
+        => Task.Run(() =>
+        {
+            if (direction == DictionaryQueryDirection.ChineseToEnglish)
+            {
+                var (index, message) = LoadCedict(cancellationToken);
+                return new DictionaryLoadResult(index, message, null, null);
+            }
+            var english = LoadEcdict(cancellationToken);
+            return new DictionaryLoadResult(null, null, english.Index, english.Message);
+        }, cancellationToken);
+
+    private (CedictIndex? Index, string? Message) LoadCedict(CancellationToken token)
     {
         var (source, message) = ResolveSource(
             CedictSlot,
@@ -100,8 +111,8 @@ public sealed class AppDictionaryResources
         try
         {
             return (resolved.FilePath is { } path
-                ? DictionarySourceLoader.LoadChineseIndex(path)
-                : LoadEmbeddedChinese(resolved.Resource!), null);
+                ? DictionarySourceLoader.LoadChineseIndex(path, token)
+                : LoadEmbeddedChinese(resolved.Resource!, token), null);
         }
         catch (FileNotFoundException ex)
         {
@@ -118,7 +129,7 @@ public sealed class AppDictionaryResources
         }
     }
 
-    private (EcdictIndex? Index, string? Message) LoadEcdict()
+    private (EcdictIndex? Index, string? Message) LoadEcdict(CancellationToken token)
     {
         var (source, message) = ResolveSource(
             EcdictSlot,
@@ -134,8 +145,8 @@ public sealed class AppDictionaryResources
         try
         {
             return (resolved.FilePath is { } path
-                ? DictionarySourceLoader.LoadEnglishIndex(path)
-                : LoadEmbeddedEnglish(resolved.Resource!), null);
+                ? DictionarySourceLoader.LoadEnglishIndex(path, token)
+                : LoadEmbeddedEnglish(resolved.Resource!, token), null);
         }
         catch (FileNotFoundException ex)
         {
@@ -152,22 +163,22 @@ public sealed class AppDictionaryResources
         }
     }
 
-    private static CedictIndex LoadEmbeddedChinese(BundledDictionaryResource resource)
+    private static CedictIndex LoadEmbeddedChinese(BundledDictionaryResource resource, CancellationToken token)
     {
         using var stream = OpenEmbedded(resource);
         return DictionarySourceLoader.LoadChineseIndex(
             stream,
             resource.Format,
-            resource.SourceName);
+            resource.SourceName, token);
     }
 
-    private static EcdictIndex LoadEmbeddedEnglish(BundledDictionaryResource resource)
+    private static EcdictIndex LoadEmbeddedEnglish(BundledDictionaryResource resource, CancellationToken token)
     {
         using var stream = OpenEmbedded(resource);
         return DictionarySourceLoader.LoadEnglishIndex(
             stream,
             resource.Format,
-            resource.SourceName);
+            resource.SourceName, token);
     }
 
     private static Stream OpenEmbedded(BundledDictionaryResource resource)

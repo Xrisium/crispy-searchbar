@@ -1,7 +1,8 @@
-using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using CrispySearchbar.Core.Configuration;
 using CrispySearchbar.Core.Dictionary;
+using CrispySearchbar.Core.History;
 using CrispySearchbar.Core.Localization;
 using CrispySearchbar.Core.Modes;
 using CrispySearchbar.Core.Search;
@@ -10,37 +11,20 @@ using CrispySearchbar.Dictionary;
 namespace CrispySearchbar.ViewModels;
 
 /// <summary>主窗口视图模型：负责当前模式、查询文本与执行动作。</summary>
-public sealed class MainWindowViewModel : INotifyPropertyChanged
+public sealed partial class MainWindowViewModel : INotifyPropertyChanged
 {
-    public const int DictionaryMaxResults = 12;
-
-    private const string DictionaryModeKey = "dictionary";
-
-    private string EmptyDictionaryHint => _dictionaryEmptyHint;
-
-    private string LoadingDictionaryHint => _strings.DictionaryLoadingHint;
-
     private AppStrings _strings;
 
     private IReadOnlyList<SearchMode> _modes;
     private readonly Action<string> _openUrl;
-    private Func<Task<DictionaryLoadResult>>? _loadDictionary;
     private bool _clearQueryOnHide;
-    private string _dictionaryEmptyHint;
 
     private int _modeIndex;
+    private (string ModeKey, string Query)? _beforeEmoji;
     private bool _isSearchBarVisible;
     private bool _isModeWheelOpen;
     private int _modeWheelSelectedIndex;
     private string _query = string.Empty;
-
-    private Task<DictionaryLoadResult>? _dictionaryLoadTask;
-    private CancellationTokenSource? _dictionaryQueryCts;
-    private int _dictionarySearchVersion;
-    private IReadOnlyList<DictionaryCandidateViewModel> _dictionaryMatches = Array.Empty<DictionaryCandidateViewModel>();
-    private int _dictionarySelectedIndex = -1;
-    private DictionaryCandidateViewModel? _dictionaryDetailHit;
-    private string _dictionaryHint = string.Empty;
 
     public MainWindowViewModel(
         AppStrings strings,
@@ -49,7 +33,10 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         bool clearQueryOnHide = true,
         string? dictionaryEmptyHint = null,
         Func<Task<DictionaryLoadResult>>? loadDictionary = null,
-        EmojiModeViewModel? emoji = null)
+        EmojiModeViewModel? emoji = null,
+        Func<DictionaryQueryDirection, Task<DictionaryLoadResult>>? loadDirection = null,
+        DictionaryNotebook? dictionaryNotebook = null,
+        bool rememberDictionaryHistory = false)
     {
         ArgumentNullException.ThrowIfNull(strings);
         _strings = strings;
@@ -59,6 +46,9 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         _clearQueryOnHide = clearQueryOnHide;
         _dictionaryEmptyHint = dictionaryEmptyHint ?? strings.DictionaryEmptyHint;
         _loadDictionary = loadDictionary;
+        _loadDirection = loadDirection;
+        _dictionaryNotebook = dictionaryNotebook;
+        ConfigureDictionaryHistory(rememberDictionaryHistory);
         _dictionaryHint = _dictionaryEmptyHint;
     }
 
@@ -74,14 +64,18 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         AppStrings strings,
         IReadOnlyList<SearchMode> modes,
         bool clearQueryOnHide,
-        string? dictionaryEmptyHint = null)
+        string? dictionaryEmptyHint = null,
+        bool? rememberDictionaryHistory = null)
     {
         ArgumentNullException.ThrowIfNull(strings);
         ArgumentNullException.ThrowIfNull(modes);
 
         var previousModeKey = _modes.Count > 0 ? _modes[_modeIndex].Key : null;
         _strings = strings;
+        OnPropertyChanged(nameof(DictionaryTexts));
         OnPropertyChanged(nameof(DictionaryWebDefinitionText));
+        if (rememberDictionaryHistory is { } remember)
+            ConfigureDictionaryHistory(remember);
         _modes = modes;
         _clearQueryOnHide = clearQueryOnHide;
         _dictionaryEmptyHint = dictionaryEmptyHint ?? strings.DictionaryEmptyHint;
@@ -99,49 +93,7 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(IsEmojiPopupOpen));
         Emoji?.Update(Query, IsSearchBarVisible && IsEmojiMode);
 
-        if (IsDictionaryMode)
-        {
-            if (string.IsNullOrWhiteSpace(Query))
-            {
-                ClearDictionaryState();
-                DictionaryHint = EmptyDictionaryHint;
-                NotifyDictionaryState();
-            }
-            else
-            {
-                _ = SearchDictionaryAsync();
-            }
-        }
-    }
-
-    /// <summary>
-    /// 词典路径配置变化后由 App 调用，替换数据源加载任务；
-    /// 正在查询/展示的旧数据会被取消，词典模式下新查询再等待新任务。
-    /// </summary>
-    public void ReloadDictionarySource(Func<Task<DictionaryLoadResult>> loadDictionary)
-    {
-        ArgumentNullException.ThrowIfNull(loadDictionary);
-
-        _loadDictionary = loadDictionary;
-        _dictionaryLoadTask = null;
-        if (!IsDictionaryMode)
-        {
-            return;
-        }
-
-        _dictionaryQueryCts?.Cancel();
-        _dictionarySearchVersion++;
-        ClearDictionarySearchResults();
-
-        if (string.IsNullOrWhiteSpace(Query))
-        {
-            DictionaryHint = EmptyDictionaryHint;
-            NotifyDictionaryState();
-        }
-        else
-        {
-            _ = SearchDictionaryAsync();
-        }
+        RefreshDictionary();
     }
 
     public SearchMode CurrentMode => _modes[_modeIndex];
@@ -159,6 +111,8 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
             }
 
             _isModeWheelOpen = value;
+            if (value)
+                _pendingLookup = PendingLookup.None;
             OnPropertyChanged();
             OnPropertyChanged(nameof(IsDictionaryPopupOpen));
             OnPropertyChanged(nameof(IsEmojiPopupOpen));
@@ -181,7 +135,16 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         }
     }
 
-    public EmojiModeViewModel? Emoji { get; }
+    public EmojiModeViewModel? Emoji { get; private set; }
+
+    internal void SetEmoji(EmojiModeViewModel? emoji)
+    {
+        if (ReferenceEquals(Emoji, emoji))
+            return;
+        Emoji = emoji;
+        OnPropertyChanged(nameof(Emoji));
+        OnPropertyChanged(nameof(IsEmojiPopupOpen));
+    }
     public bool IsEmojiMode => CurrentMode.Key == "emoji";
     public bool IsEmojiPopupOpen => IsSearchBarVisible && IsEmojiMode && !IsModeWheelOpen && Emoji is not null;
     public bool SelectMode(string key)
@@ -191,14 +154,18 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         SetMode(index); return true;
     }
 
-    public bool IsDictionaryMode => CurrentMode.Key == DictionaryModeKey;
-
-    public bool IsDictionaryPanelOpen => IsDictionaryMode && !IsDictionaryDetailOpen;
-
-    /// <summary>
-    /// 候选浮层属于搜索框层级：搜索框本身不可见时，任何候选/详情浮层都不允许打开。
-    /// </summary>
-    public bool IsDictionaryPopupOpen => IsSearchBarVisible && IsDictionaryMode && !IsModeWheelOpen;
+    /// <summary>只有全局直达 Emoji 是临时切换。Tab 和轮盘仍会记住用户明确选中的模式。</summary>
+    public bool SelectTemporaryEmojiMode()
+    {
+        if (IsEmojiMode)
+            return true;
+        var previous = (CurrentMode.Key, Query);
+        if (!SelectMode(ModePreferenceDefaults.Emoji))
+            return false;
+        _beforeEmoji = previous;
+        Query = string.Empty;
+        return true;
+    }
 
     /// <summary>搜索框窗口当前是否显示；由主窗口在显示/隐藏时同步。</summary>
     public bool IsSearchBarVisible
@@ -219,84 +186,6 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         }
     }
 
-    public bool IsDictionaryDetailOpen => DictionaryDetailHit is not null;
-
-    public string DictionaryHint
-    {
-        get => _dictionaryHint;
-        private set
-        {
-            if (_dictionaryHint == value)
-            {
-                return;
-            }
-
-            _dictionaryHint = value;
-            OnPropertyChanged();
-        }
-    }
-
-    public ObservableCollection<DictionaryCandidateViewModel> DictionaryCandidates { get; } = [];
-
-    public bool HasDictionaryCandidates => DictionaryCandidates.Count > 0;
-
-    public bool ShowDictionaryHint => IsDictionaryPanelOpen && !HasDictionaryCandidates;
-
-    public int DictionarySelectedIndex
-    {
-        get => _dictionarySelectedIndex;
-        set
-        {
-            if (_dictionarySelectedIndex == value)
-            {
-                return;
-            }
-
-            _dictionarySelectedIndex = value;
-            OnPropertyChanged();
-        }
-    }
-
-    public DictionaryCandidateViewModel? DictionaryDetailHit
-    {
-        get => _dictionaryDetailHit;
-        private set
-        {
-            if (ReferenceEquals(_dictionaryDetailHit, value))
-            {
-                return;
-            }
-
-            _dictionaryDetailHit = value;
-            OnPropertyChanged();
-        }
-    }
-
-    public string DictionaryDetailTitle => DictionaryDetailHit?.DetailTitle ?? string.Empty;
-
-    public bool DictionaryDetailHasSubtitle => !string.IsNullOrWhiteSpace(DictionaryDetailSubtitle);
-
-    public string DictionaryDetailSubtitle => DictionaryDetailHit?.DetailSubtitle ?? string.Empty;
-
-    /// <summary>释义以“• ”分行预览，避免详情视图引入额外数据模板。</summary>
-    public string DictionaryDetailDefinitionText
-    {
-        get
-        {
-            var definitions = DictionaryDetailHit?.Definitions;
-            if (definitions is null || definitions.Count == 0)
-            {
-                return string.Empty;
-            }
-
-            return string.Join("\n", definitions.Select(definition => "• " + definition));
-        }
-    }
-
-    public string DictionaryDetailSource => DictionaryDetailHit?.Source ?? string.Empty;
-
-    public string DictionaryWebDefinitionText => _strings.DictionaryWebDefinitionText;
-
     public string Query
     {
         get => _query;
@@ -311,15 +200,16 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
             OnPropertyChanged();
             Emoji?.Update(value, IsSearchBarVisible && IsEmojiMode);
 
-            if (IsDictionaryMode)
+            if (IsDictionaryMode && IsSearchBarVisible)
             {
                 _ = SearchDictionaryAsync();
             }
         }
     }
 
-    /// <summary>快速按 Tab：切换到下一个模式。</summary>
-    public void CycleMode() => SetMode((_modeIndex + 1) % _modes.Count);
+    /// <summary>轻按切换模式，按住 Shift 时按相反方向循环。</summary>
+    public void CycleMode(bool reverse = false)
+        => SetMode((_modeIndex + (reverse ? _modes.Count - 1 : 1)) % _modes.Count);
 
     /// <summary>长按 Tab 打开模式轮盘，高亮当前模式。</summary>
     public void OpenModeWheel()
@@ -398,75 +288,10 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
             return;
         }
 
+        _beforeEmoji = null;
         _modeIndex = index;
         OnPropertyChanged(nameof(CurrentMode));
         OnModeChanged();
-    }
-
-    /// <summary>↑/↓ 在词典候选中移动选择。</summary>
-    public void MoveDictionarySelection(int delta)
-    {
-        if (!IsDictionaryMode || IsDictionaryDetailOpen || _dictionaryMatches.Count == 0)
-        {
-            return;
-        }
-
-        var count = _dictionaryMatches.Count;
-        var current = DictionarySelectedIndex;
-        var next = current < 0
-            ? (delta > 0 ? 0 : count - 1)
-            : Math.Clamp(current + delta, 0, count - 1);
-        DictionarySelectedIndex = next;
-    }
-
-    /// <summary>打开当前选择（或第一项）的词典详情。</summary>
-    public bool OpenSelectedDictionaryEntry()
-    {
-        if (!IsDictionaryMode || IsDictionaryDetailOpen || _dictionaryMatches.Count == 0)
-        {
-            return false;
-        }
-
-        var index = DictionarySelectedIndex;
-        if (index < 0 || index >= _dictionaryMatches.Count)
-        {
-            index = 0;
-        }
-
-        ShowDictionaryDetail(_dictionaryMatches[index]);
-        return true;
-    }
-
-    /// <summary>鼠标单击候选行时直接打开对应词条详情。</summary>
-    public bool OpenDictionaryCandidate(DictionaryCandidateViewModel candidate)
-    {
-        var index = candidate is null ? -1 : DictionaryCandidates.IndexOf(candidate);
-        if (index < 0)
-        {
-            return false;
-        }
-
-        DictionarySelectedIndex = index;
-        return OpenSelectedDictionaryEntry();
-    }
-
-    /// <summary>按当前详情词条的方向与词头，在默认浏览器打开剑桥词典。</summary>
-    public void OpenWebDictionary()
-    {
-        var hit = DictionaryDetailHit;
-        var template = hit switch
-        {
-            ChineseDictionaryCandidateViewModel =>
-                "https://dictionary.cambridge.org/dictionary/chinese-simplified-english/{0}",
-            EnglishDictionaryCandidateViewModel =>
-                "https://dictionary.cambridge.org/dictionary/english-chinese-simplified/{0}",
-            _ => null,
-        };
-
-        if (template is not null && !string.IsNullOrWhiteSpace(hit?.DetailTitle))
-        {
-            _openUrl(OpenUrlBuilder.Build(template, hit.DetailTitle));
-        }
     }
 
     /// <summary>
@@ -502,13 +327,16 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
     {
         IsSearchBarVisible = false;
         Emoji?.Update(Query, false);
-        if (_clearQueryOnHide)
+        if (_beforeEmoji is { } previous && IsEmojiMode)
         {
-            Query = string.Empty;
-            return;
+            _beforeEmoji = null;
+            if (SelectMode(previous.ModeKey) && !_clearQueryOnHide)
+                Query = previous.Query;
         }
-
-        ClearDictionaryState();
+        if (_clearQueryOnHide)
+            Query = string.Empty;
+        if (IsDictionaryMode)
+            ClearDictionaryState();
     }
 
     /// <summary>窗口重新显示时刷新词典状态，避免残留详情或过期候选。</summary>
@@ -516,21 +344,8 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
     {
         IsSearchBarVisible = true;
         Emoji?.Update(Query, IsEmojiMode);
-        if (!IsDictionaryMode)
-        {
-            return;
-        }
-
-        if (!string.IsNullOrWhiteSpace(Query))
-        {
-            _ = SearchDictionaryAsync();
-        }
-        else
-        {
-            ClearDictionaryState();
-            DictionaryHint = EmptyDictionaryHint;
-            NotifyDictionaryState();
-        }
+        if (IsDictionaryMode)
+            RefreshDictionary();
     }
 
     private void OnModeChanged()
@@ -538,197 +353,7 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(IsEmojiMode));
         OnPropertyChanged(nameof(IsEmojiPopupOpen));
         Emoji?.Update(Query, IsSearchBarVisible && IsEmojiMode);
-        if (!IsDictionaryMode)
-        {
-            ClearDictionaryState();
-            return;
-        }
-
-        if (!string.IsNullOrWhiteSpace(Query))
-        {
-            _ = SearchDictionaryAsync();
-        }
-        else
-        {
-            ClearDictionaryState();
-            DictionaryHint = EmptyDictionaryHint;
-            NotifyDictionaryState();
-        }
-    }
-
-    private async Task SearchDictionaryAsync()
-    {
-        _dictionaryQueryCts?.Cancel();
-        _dictionaryQueryCts = new CancellationTokenSource();
-        var cancellation = _dictionaryQueryCts;
-        var version = ++_dictionarySearchVersion;
-
-        ClearDictionarySearchResults();
-        var query = Query;
-        if (string.IsNullOrWhiteSpace(query))
-        {
-            DictionaryHint = EmptyDictionaryHint;
-            NotifyDictionaryState();
-            return;
-        }
-
-        DictionaryHint = LoadingDictionaryHint;
-        NotifyDictionaryState();
-
-        try
-        {
-            var result = await GetDictionaryLoadResultAsync();
-            if (version != _dictionarySearchVersion || cancellation.IsCancellationRequested)
-            {
-                return;
-            }
-
-            // 中文输入特征 → 汉英（CC-CEDICT）；其余按英汉（ECDICT）查询。
-            var direction = DictionaryQueryClassifier.Detect(query);
-            if (direction == DictionaryQueryDirection.ChineseToEnglish)
-            {
-                if (result.CedictIndex is null)
-                {
-                    DictionaryHint = result.CedictMessage ?? EmptyDictionaryHint;
-                    NotifyDictionaryState();
-                    return;
-                }
-
-                var matches = await Task.Run(
-                    () => result.CedictIndex.Search(query, DictionaryMaxResults),
-                    cancellation.Token);
-                if (version != _dictionarySearchVersion || cancellation.IsCancellationRequested)
-                {
-                    return;
-                }
-
-                ApplyChineseMatches(query, matches);
-            }
-            else
-            {
-                if (result.EcdictIndex is null)
-                {
-                    DictionaryHint = result.EcdictMessage ?? EmptyDictionaryHint;
-                    NotifyDictionaryState();
-                    return;
-                }
-
-                var matches = await Task.Run(
-                    () => result.EcdictIndex.Search(query, DictionaryMaxResults),
-                    cancellation.Token);
-                if (version != _dictionarySearchVersion || cancellation.IsCancellationRequested)
-                {
-                    return;
-                }
-
-                ApplyEnglishMatches(query, matches);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // 过期查询/快速连续输入：静默丢弃。
-        }
-        catch (Exception ex)
-        {
-            if (version != _dictionarySearchVersion)
-            {
-                return;
-            }
-
-            DictionaryHint = _strings.FormatDictionaryLoadFailed(ex.Message);
-            NotifyDictionaryState();
-        }
-    }
-
-    private Task<DictionaryLoadResult> GetDictionaryLoadResultAsync()
-    {
-        if (_dictionaryLoadTask is not null)
-        {
-            return _dictionaryLoadTask;
-        }
-
-        if (_loadDictionary is null)
-        {
-            return Task.FromResult(DictionaryLoadResult.MissingAll(_strings.DictionaryDataSourceNotConfigured));
-        }
-
-        // 加载任务由应用启动时创建一次；后续查询只等待同一个已完成任务，不重新加载。
-        _dictionaryLoadTask = _loadDictionary();
-        return _dictionaryLoadTask;
-    }
-
-    private void ApplyChineseMatches(string query, IReadOnlyList<DictionaryEntry> matches)
-    {
-        var viewModels = matches.Select(entry => (DictionaryCandidateViewModel)new ChineseDictionaryCandidateViewModel(entry)).ToArray();
-        ApplyDictionaryMatches(query, viewModels);
-    }
-
-    private void ApplyEnglishMatches(string query, IReadOnlyList<EcdictEntry> matches)
-    {
-        var viewModels = matches.Select(entry => (DictionaryCandidateViewModel)new EnglishDictionaryCandidateViewModel(entry)).ToArray();
-        ApplyDictionaryMatches(query, viewModels);
-    }
-
-    private void ApplyDictionaryMatches(string query, IReadOnlyList<DictionaryCandidateViewModel> matches)
-    {
-        DictionaryCandidates.Clear();
-        _dictionaryMatches = matches;
-        foreach (var match in matches)
-        {
-            DictionaryCandidates.Add(match);
-        }
-
-        DictionarySelectedIndex = matches.Count > 0 ? 0 : -1;
-        DictionaryHint = matches.Count == 0
-            ? _strings.FormatDictionaryNoResults(query)
-            : string.Empty;
-        NotifyDictionaryState();
-    }
-
-    private void ShowDictionaryDetail(DictionaryCandidateViewModel hit)
-    {
-        _dictionaryQueryCts?.Cancel();
-        _dictionarySearchVersion++;
-        ClearDictionarySearchResults();
-        DictionaryDetailHit = hit;
-        DictionaryHint = string.Empty;
-        NotifyDictionaryState();
-    }
-
-    private void ClearDictionaryState()
-    {
-        _dictionaryQueryCts?.Cancel();
-        _dictionarySearchVersion++;
-        ClearDictionarySearchResults();
-        DictionaryHint = EmptyDictionaryHint;
-        NotifyDictionaryState();
-    }
-
-    private void ClearDictionarySearchResults()
-    {
-        DictionaryCandidates.Clear();
-        _dictionaryMatches = Array.Empty<DictionaryCandidateViewModel>();
-        _dictionarySelectedIndex = -1;
-        _dictionaryDetailHit = null;
-    }
-
-    private void NotifyDictionaryState()
-    {
-        OnPropertyChanged(nameof(IsDictionaryMode));
-        OnPropertyChanged(nameof(IsDictionaryPopupOpen));
-        OnPropertyChanged(nameof(IsDictionaryPanelOpen));
-        OnPropertyChanged(nameof(IsDictionaryDetailOpen));
-        OnPropertyChanged(nameof(HasDictionaryCandidates));
-        OnPropertyChanged(nameof(ShowDictionaryHint));
-        OnPropertyChanged(nameof(DictionaryHint));
-        OnPropertyChanged(nameof(DictionarySelectedIndex));
-        OnPropertyChanged(nameof(DictionaryDetailHit));
-        OnPropertyChanged(nameof(DictionaryDetailTitle));
-        OnPropertyChanged(nameof(DictionaryDetailSubtitle));
-        OnPropertyChanged(nameof(DictionaryDetailHasSubtitle));
-        OnPropertyChanged(nameof(DictionaryDetailDefinitionText));
-        OnPropertyChanged(nameof(DictionaryDetailSource));
-        OnPropertyChanged(nameof(DictionaryWebDefinitionText));
+        RefreshDictionary();
     }
 
     private void OnPropertyChanged([CallerMemberName] string? propertyName = null)

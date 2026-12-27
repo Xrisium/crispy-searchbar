@@ -8,8 +8,6 @@ public static class EcdictParser
 {
     public const string SourceName = "ECDICT";
 
-    private const int MaxSensesPerEntry = 64;
-
     public static IReadOnlyList<EcdictEntry> Parse(TextReader reader)
     {
         ArgumentNullException.ThrowIfNull(reader);
@@ -62,7 +60,8 @@ public static class EcdictParser
         var definition = Field(fields, columnIndex, "definition");
         var exchange = Clean(Field(fields, columnIndex, "exchange"));
 
-        var senses = BuildSenses(translation, definition);
+        var senses = DictionaryCsvParser.BuildSenses(
+            !string.IsNullOrWhiteSpace(translation) ? translation : definition);
         if (senses.Count == 0)
         {
             return null;
@@ -90,22 +89,6 @@ public static class EcdictParser
 
         var trimmed = value.Trim();
         return trimmed.Length == 0 ? null : trimmed;
-    }
-
-    private static IReadOnlyList<string> BuildSenses(string? translation, string? definition)
-    {
-        var text = !string.IsNullOrWhiteSpace(translation) ? translation : definition;
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return [];
-        }
-
-        var senses = text.Split(
-            ['\r', '\n'],
-            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        return senses.Length <= MaxSensesPerEntry
-            ? senses
-            : senses.Take(MaxSensesPerEntry).ToArray();
     }
 
 }

@@ -33,9 +33,11 @@ public sealed class DictionaryCandidateClickTests
 
         Assert.True(viewModel.IsDictionaryDetailOpen, "点击候选词条后详情卡片应打开。");
         Assert.Equal(expected, viewModel.DictionaryDetailTitle);
-        // 详情打开时清理候选列表，选中下标随之复位（与 Enter 打开详情的行为一致）。
+        // 详情打开时隐藏列表、复位选中下标，返回后恢复此前点击的行。
         Assert.Equal(-1, viewModel.DictionarySelectedIndex);
         Assert.False(viewModel.IsDictionaryPanelOpen, "详情打开后候选列表应让位给详情卡片。");
+        Assert.True(viewModel.CloseDictionaryDetail());
+        Assert.Equal(1, viewModel.DictionarySelectedIndex);
     }
 
     private static async Task<(Window Window, MainWindowViewModel ViewModel)> CreateDictionaryWindowAsync(

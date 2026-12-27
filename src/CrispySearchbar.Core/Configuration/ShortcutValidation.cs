@@ -73,7 +73,7 @@ public static class ShortcutValidation
 
         var emojiCopy = action == ShortcutAction.CopyEmoji
             && binding.Key == "C" && binding.Modifiers == (ShortcutModifiers.Control | ShortcutModifiers.Shift);
-        if (action is not (ShortcutAction.ToggleVisibility or ShortcutAction.ShowEmoji)
+        if (!ShortcutDefaults.IsGlobal(action)
             && !emojiCopy && IsReservedTextEditingBinding(binding))
         {
             return Issue(

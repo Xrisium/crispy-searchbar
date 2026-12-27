@@ -5,7 +5,7 @@ using CrispySearchbar.Core.Configuration;
 namespace CrispySearchbar.Platform;
 
 /// <summary>Win+. needs a narrow shell-shortcut hook. Other bindings use RegisterHotKey.</summary>
-public sealed class EmojiHotkeyService : IDisposable
+public sealed class EmojiHotkeyService : IGlobalHotkeyService
 {
     private readonly IGlobalHotkeyService _ordinary = GlobalHotkeyServiceFactory.Create();
     private readonly Func<bool> _shouldSkip;
@@ -30,6 +30,8 @@ public sealed class EmojiHotkeyService : IDisposable
     public static bool IsShellEmojiBinding(ShortcutBinding binding)
         => binding.Modifiers == ShortcutModifiers.Win && binding.Key == ".";
 
+    public bool TryStart(ShortcutBinding binding) => !IsRegistered && TryApply(binding);
+
     public static bool CanInstallShellHook()
     {
         if (!OperatingSystem.IsWindows())
@@ -46,20 +48,27 @@ public sealed class EmojiHotkeyService : IDisposable
     {
         if (CurrentBinding == binding && (binding is null || IsRegistered))
             return true;
-        StopHook();
-        _ordinary.TryApply(null);
-        CurrentBinding = binding;
-        if (binding is null)
+        if (binding is null || !IsShellEmojiBinding(binding))
+        {
+            if (!_ordinary.TryApply(binding))
+                return false;
+            StopHook();
+            CurrentBinding = binding;
             return true;
-        if (!IsShellEmojiBinding(binding))
-            return _ordinary.TryApply(binding);
+        }
         if (!OperatingSystem.IsWindows())
             return false;
         _ready.Reset();
         _enabled = true;
         _thread = new Thread(Run) { IsBackground = true, Name = "CrispySearchbar.EmojiHotkey" };
         _thread.Start();
-        return _ready.Wait(1000) && _hook != IntPtr.Zero;
+        if (!_ready.Wait(1000) || _hook == IntPtr.Zero || !_ordinary.TryApply(null))
+        {
+            StopHook();
+            return false;
+        }
+        CurrentBinding = binding;
+        return true;
     }
     private void OnOrdinaryPressed()
     {

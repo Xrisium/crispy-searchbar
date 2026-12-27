@@ -159,6 +159,30 @@ public class ShortcutDefaultsTests
 
 public class ShortcutCatalogTests
 {
+    [Theory]
+    [InlineData(ShortcutAction.ShowWebSearch, ModePreferenceDefaults.WebSearch)]
+    [InlineData(ShortcutAction.ShowWikipedia, ModePreferenceDefaults.Wikipedia)]
+    [InlineData(ShortcutAction.ShowAskAi, ModePreferenceDefaults.AskAi)]
+    [InlineData(ShortcutAction.ShowDictionary, ModePreferenceDefaults.Dictionary)]
+    public void DirectModeHotkeys_AreOptionalAndShareValidation(ShortcutAction action, string modeKey)
+    {
+        var settings = new AppSettings();
+        Assert.True(ShortcutDefaults.IsGlobal(action));
+        Assert.Equal(modeKey, ShortcutDefaults.GetModeKey(action));
+        Assert.False(ShortcutCatalog.Default.IsBound(action));
+        ShortcutDefaults.SetValue(settings, action, "Invalid");
+        Assert.False(ShortcutCatalog.Create(settings).IsBound(action));
+        Assert.True(ShortcutNormalizer.Normalize(settings));
+        Assert.Empty(ShortcutDefaults.GetValue(settings, action));
+        ShortcutDefaults.SetValue(settings, action, "Ctrl+Alt+M");
+        Assert.Equal("Ctrl+Alt+M", ShortcutCatalog.Create(settings).GetStorage(action));
+        Assert.Empty(ShortcutValidation.Validate(settings));
+        ShortcutDefaults.SetValue(settings, action, "Alt+Space");
+        var issue = Assert.Single(ShortcutValidation.Validate(settings));
+        Assert.Equal(ShortcutValidation.DuplicateError, issue.ErrorKey);
+        Assert.Equal(ShortcutDefaults.GetPropertyName(action), issue.PropertyName);
+    }
+
     [Fact]
     public void Defaults_KeepDocumentedBindings()
     {

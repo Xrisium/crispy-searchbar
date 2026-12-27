@@ -13,7 +13,7 @@ public interface IGlobalHotkeyService : IDisposable
 
     ShortcutBinding? CurrentBinding { get; }
 
-    /// <summary>启动消息线程并注册；失败返回 false（例如组合键已被占用）。</summary>
+    /// <summary>首次注册，失败返回 false（例如组合键已被占用）。</summary>
     bool TryStart(ShortcutBinding binding);
 
     /// <summary>运行期切换/注销新键位；失败时尽量保持旧键位并返回 false。</summary>
@@ -43,398 +43,130 @@ public static class GlobalHotkeyProbeFactory
             : new NoopGlobalHotkeyProbe();
 }
 
-/// <summary>Windows 实现：RegisterHotKey + 消息专用窗口接收 WM_HOTKEY。</summary>
+/// <summary>
+/// 在 Avalonia UI 线程建立消息专用窗口，复用已有 Windows 消息循环。
+/// 注册、换绑与释放在同一线程完成，不为每个直达键创建消息线程。
+/// </summary>
 public sealed class WindowsGlobalHotkeyService : IGlobalHotkeyService
 {
-    private const int HotkeyId = 0xC51A;
     private const uint ModAlt = 0x0001;
     private const uint ModControl = 0x0002;
     private const uint ModShift = 0x0004;
     private const uint ModWin = 0x0008;
     private const uint ModNoRepeat = 0x4000;
     private const uint WmHotkey = 0x0312;
-    private const uint WmQuit = 0x0012;
-    private const uint WmApplyHotkey = 0x8001;
     private const int HwndMessage = -3;
-    private const string WindowClassName = "CrispySearchbarHotkeyWindow";
-
-    private readonly object _gate = new();
-    private readonly ManualResetEventSlim _startCompleted = new(false);
-    private readonly ManualResetEventSlim _applyCompleted = new(false);
-    private readonly string _windowClassName =
-        WindowClassName + Guid.NewGuid().ToString("N");
-    private Thread? _thread;
-    private uint _threadId;
-    private IntPtr _windowHandle;
+    private static readonly object RegistrationGate = new();
+    private readonly string _windowClassName = "CrispySearchbarHotkeyWindow" + Guid.NewGuid().ToString("N");
     private WndProcDelegate? _wndProc;
-    private bool _started;
+    private IntPtr _windowHandle;
+    private int _hotkeyId;
     private bool _disposed;
-    private bool _isRegistered;
-    private bool _operationSucceeded;
-    private ShortcutBinding? _currentBinding;
-    private ShortcutBinding? _requestedBinding;
 
     public event Action? Pressed;
+    public bool IsRegistered => CurrentBinding is not null;
+    public ShortcutBinding? CurrentBinding { get; private set; }
 
-    public bool IsRegistered
-    {
-        get
-        {
-            lock (_gate)
-            {
-                return _isRegistered;
-            }
-        }
-    }
-
-    public ShortcutBinding? CurrentBinding
-    {
-        get
-        {
-            lock (_gate)
-            {
-                return _currentBinding;
-            }
-        }
-    }
-
-    public bool TryStart(ShortcutBinding binding)
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            return false;
-        }
-
-        lock (_gate)
-        {
-            if (_disposed || _started)
-            {
-                return false;
-            }
-
-            _requestedBinding = binding;
-            _started = true;
-            _operationSucceeded = false;
-            _thread = new Thread(RunMessageLoop)
-            {
-                IsBackground = true,
-                Name = "CrispySearchbar.Hotkey",
-            };
-            _thread.SetApartmentState(ApartmentState.STA);
-            _startCompleted.Reset();
-            _thread.Start();
-        }
-
-        _startCompleted.Wait(TimeSpan.FromSeconds(3));
-        lock (_gate)
-        {
-            return _operationSucceeded && _isRegistered;
-        }
-    }
+    public bool TryStart(ShortcutBinding binding) => _windowHandle == IntPtr.Zero && TryApply(binding);
 
     public bool TryApply(ShortcutBinding? binding)
     {
-        if (!OperatingSystem.IsWindows())
-        {
+        if (_disposed || !OperatingSystem.IsWindows())
             return false;
+        if (binding == CurrentBinding)
+            return true;
+        if (binding is null)
+        {
+            if (!UnregisterHotKey(_windowHandle, _hotkeyId))
+                return false;
+
+            CurrentBinding = null;
+            return true;
         }
 
-        bool needsStart;
-        lock (_gate)
+        if (_windowHandle == IntPtr.Zero && !CreateMessageWindow())
+            return false;
+
+        // 先注册新键再释放旧键。其他应用占用新键时，旧键从未失效。
+        var nextId = _hotkeyId == 1 ? 2 : 1;
+        lock (RegistrationGate)
         {
-            if (_disposed)
+            if (!RegisterHotKey(_windowHandle, nextId,
+                    ToWin32Modifiers(binding.Modifiers) | ModNoRepeat, ToVirtualKey(binding.Key)))
+                return false;
+
+            if (IsRegistered && !UnregisterHotKey(_windowHandle, _hotkeyId))
             {
+                UnregisterHotKey(_windowHandle, nextId);
                 return false;
             }
-
-            needsStart = !_started || _thread is not { IsAlive: true };
+            _hotkeyId = nextId;
+            CurrentBinding = binding;
         }
+        return true;
+    }
 
-        if (needsStart)
+    internal static bool CanRegister(ShortcutBinding binding)
+    {
+        // 后台探测不能短暂占住同一进程正要保存的键位。
+        lock (RegistrationGate)
         {
-            return binding is null || TryStart(binding);
-        }
-
-        IntPtr windowHandle;
-        lock (_gate)
-        {
-            if (_disposed)
-            {
-                return false;
-            }
-
-            if (binding is not null
-                && _isRegistered
-                && _currentBinding is { } current
-                && current == binding)
-            {
-                return true;
-            }
-
-            _requestedBinding = binding;
-            windowHandle = _windowHandle;
-        }
-
-        if (windowHandle == IntPtr.Zero
-            || !PostMessage(windowHandle, WmApplyHotkey, IntPtr.Zero, IntPtr.Zero))
-        {
-            return false;
-        }
-
-        _operationSucceeded = false;
-        _applyCompleted.Reset();
-        if (!_applyCompleted.Wait(TimeSpan.FromSeconds(3)))
-        {
-            return false;
-        }
-
-        lock (_gate)
-        {
-            return _operationSucceeded && _isRegistered && _currentBinding == binding;
+            using var probe = new WindowsGlobalHotkeyService();
+            return probe.TryStart(binding);
         }
     }
 
-    public void Dispose()
+    private bool CreateMessageWindow()
     {
-        lock (_gate)
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            _disposed = true;
-            if (!_started)
-            {
-                return;
-            }
-        }
-
-        if (_thread is { IsAlive: true })
-        {
-            PostThreadMessage(_threadId, WmQuit, IntPtr.Zero, IntPtr.Zero);
-            _thread.Join(TimeSpan.FromSeconds(1));
-        }
-
-        _wndProc = null;
-    }
-
-    private void RunMessageLoop()
-    {
-        _threadId = GetCurrentThreadId();
         _wndProc = WndProc;
-
         var windowClass = new WndClass
         {
             lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProc),
             hInstance = GetModuleHandle(null),
             lpszClassName = _windowClassName,
         };
-
-        RegisterClass(ref windowClass);
-
-        var windowHandle = CreateWindowEx(
-            0,
-            _windowClassName,
-            _windowClassName,
-            0,
-            0, 0, 0, 0,
-            new IntPtr(HwndMessage),
-            IntPtr.Zero,
-            windowClass.hInstance,
-            IntPtr.Zero);
-
-        if (windowHandle == IntPtr.Zero)
-        {
-            lock (_gate)
-            {
-                _windowHandle = IntPtr.Zero;
-                _isRegistered = false;
-                _currentBinding = null;
-            }
-
-            UnregisterClass(_windowClassName, GetModuleHandle(null));
-            _operationSucceeded = false;
-            _startCompleted.Set();
-            return;
-        }
-
-        lock (_gate)
-        {
-            _windowHandle = windowHandle;
-            _requestedBinding = NormalizeRequestedBinding();
-        }
-
-        var startedOk = RegisterCurrentOnWindow(windowHandle);
-        lock (_gate)
-        {
-            _operationSucceeded = startedOk;
-            if (startedOk)
-            {
-                _isRegistered = true;
-                _currentBinding = _requestedBinding;
-            }
-            else
-            {
-                _isRegistered = false;
-                _currentBinding = null;
-            }
-        }
-
-        _startCompleted.Set();
-
-        var message = new NativeMessage();
-        while (GetMessage(out message, IntPtr.Zero, 0, 0) > 0)
-        {
-            TranslateMessage(ref message);
-            DispatchMessage(ref message);
-        }
-
-        lock (_gate)
-        {
-            var handle = _windowHandle;
-            _windowHandle = IntPtr.Zero;
-            if (handle != IntPtr.Zero && _isRegistered)
-            {
-                UnregisterHotKey(handle, HotkeyId);
-            }
-
-            if (handle != IntPtr.Zero)
-            {
-                DestroyWindow(handle);
-                UnregisterClass(_windowClassName, GetModuleHandle(null));
-            }
-
-            _isRegistered = false;
-            _currentBinding = null;
-        }
-    }
-
-    private ShortcutBinding? NormalizeRequestedBinding()
-    {
-        var requested = _requestedBinding;
-        return requested is null
-            ? null
-            : ShortcutParser.TryParse(requested.ToStorageString(), out var normalized)
-                ? normalized
-                : requested;
-    }
-
-    private bool RegisterCurrentOnWindow(IntPtr windowHandle)
-    {
-        ShortcutBinding? binding;
-        lock (_gate)
-        {
-            binding = _requestedBinding;
-        }
-
-        return binding is null || RegisterSingle(windowHandle, binding);
-    }
-
-    private bool RegisterSingle(IntPtr windowHandle, ShortcutBinding binding)
-    {
-        if (windowHandle == IntPtr.Zero)
-        {
+        if (RegisterClass(ref windowClass) == 0)
             return false;
-        }
 
-        return RegisterHotKey(
-            windowHandle,
-            HotkeyId,
-            ToWin32Modifiers(binding.Modifiers) | ModNoRepeat,
-            ToVirtualKey(binding.Key));
-    }
+        _windowHandle = CreateWindowEx(0, _windowClassName, _windowClassName, 0, 0, 0, 0, 0,
+            new IntPtr(HwndMessage), IntPtr.Zero, windowClass.hInstance, IntPtr.Zero);
+        if (_windowHandle != IntPtr.Zero)
+            return true;
 
-    private void ApplyRequestedBinding()
-    {
-        ShortcutBinding? requested;
-        lock (_gate)
-        {
-            requested = _requestedBinding;
-        }
-
-        var succeeded = false;
-        var handle = _windowHandle;
-        if (handle != IntPtr.Zero)
-        {
-            var previous = _currentBinding;
-            if (requested is null)
-            {
-                if (previous is not null && _isRegistered)
-                {
-                    UnregisterHotKey(handle, HotkeyId);
-                }
-
-                lock (_gate)
-                {
-                    _isRegistered = false;
-                    _currentBinding = null;
-                }
-
-                succeeded = true;
-            }
-            else if (previous is not null && previous == requested && _isRegistered)
-            {
-                succeeded = true;
-            }
-            else
-            {
-                if (previous is not null && _isRegistered)
-                {
-                    UnregisterHotKey(handle, HotkeyId);
-                    _isRegistered = false;
-                }
-
-                if (RegisterSingle(handle, requested))
-                {
-                    lock (_gate)
-                    {
-                        _isRegistered = true;
-                        _currentBinding = requested;
-                    }
-
-                    succeeded = true;
-                }
-                else if (previous is not null)
-                {
-                    // 注册失败时恢复旧键位，避免服务进入“无热键”状态。
-                    var restored = RegisterSingle(handle, previous);
-                    lock (_gate)
-                    {
-                        _isRegistered = restored;
-                        _currentBinding = restored ? previous : null;
-                    }
-                }
-                else
-                {
-                    lock (_gate)
-                    {
-                        _isRegistered = false;
-                        _currentBinding = null;
-                    }
-                }
-            }
-        }
-
-        _operationSucceeded = succeeded;
-        _applyCompleted.Set();
+        UnregisterClass(_windowClassName, windowClass.hInstance);
+        return false;
     }
 
     private IntPtr WndProc(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam)
     {
-        if (message == WmHotkey && wParam.ToInt32() == HotkeyId)
-        {
-            Dispatcher.UIThread.Post(() => Pressed?.Invoke());
-            return IntPtr.Zero;
-        }
+        if (message != WmHotkey)
+            return DefWindowProc(hWnd, message, wParam, lParam);
 
-        if (message == WmApplyHotkey)
-        {
-            ApplyRequestedBinding();
-            return IntPtr.Zero;
-        }
+        // 忽略换绑或退出后仍在队列中的旧消息。
+        var binding = CurrentBinding;
+        if (binding is not null && wParam.ToInt32() == _hotkeyId)
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!_disposed && CurrentBinding == binding)
+                    Pressed?.Invoke();
+            });
+        return IntPtr.Zero;
+    }
 
-        return DefWindowProc(hWnd, message, wParam, lParam);
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        if (_windowHandle == IntPtr.Zero)
+            return;
+        if (IsRegistered)
+            UnregisterHotKey(_windowHandle, _hotkeyId);
+        CurrentBinding = null;
+        DestroyWindow(_windowHandle);
+        UnregisterClass(_windowClassName, GetModuleHandle(null));
+        _windowHandle = IntPtr.Zero;
+        GC.KeepAlive(_wndProc);
     }
 
     private static uint ToWin32Modifiers(ShortcutModifiers modifiers)
@@ -530,24 +262,6 @@ public sealed class WindowsGlobalHotkeyService : IGlobalHotkeyService
         [MarshalAs(UnmanagedType.LPWStr)] public string lpszClassName;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct NativePoint
-    {
-        public int X;
-        public int Y;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct NativeMessage
-    {
-        public IntPtr hwnd;
-        public uint message;
-        public IntPtr wParam;
-        public IntPtr lParam;
-        public uint time;
-        public NativePoint pt;
-    }
-
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern ushort RegisterClass(ref WndClass lpWndClass);
 
@@ -582,32 +296,11 @@ public sealed class WindowsGlobalHotkeyService : IGlobalHotkeyService
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool UnregisterClass(string lpClassName, IntPtr hInstance);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr DefWindowProc(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    private static extern int GetMessage(out NativeMessage lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
-
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool TranslateMessage(ref NativeMessage lpMsg);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr DispatchMessage(ref NativeMessage lpMsg);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool PostMessage(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool PostThreadMessage(uint idThread, uint message, IntPtr wParam, IntPtr lParam);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetModuleHandle(string? lpModuleName);
-
-    [DllImport("kernel32.dll")]
-    private static extern uint GetCurrentThreadId();
 }
 
 /// <summary>Windows 全局热键占用探针。</summary>
@@ -620,8 +313,7 @@ public sealed class WindowsGlobalHotkeyProbe : IGlobalHotkeyProbe
             return false;
         }
 
-        using var probeService = new WindowsGlobalHotkeyService();
-        return probeService.TryStart(binding);
+        return WindowsGlobalHotkeyService.CanRegister(binding);
     }
 
     public void Dispose()
@@ -639,7 +331,7 @@ internal sealed class NoopGlobalHotkeyService : IGlobalHotkeyService
         remove { }
     }
 
-    public bool IsRegistered => true;
+    public bool IsRegistered => _binding is not null;
 
     public ShortcutBinding? CurrentBinding => _binding;
 

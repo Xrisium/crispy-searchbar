@@ -16,11 +16,14 @@ public sealed class AppSettings
     public ThemePreference Theme { get; set; } = ThemePreference.System;
 
     /// <summary>
-    /// 搜索框相对主显示器工作区中央的偏移（DIP），(0, 0) 即默认居中；
+    /// 搜索框相对目标显示器工作区中央的偏移（DIP），(0, 0) 即默认居中；
     /// 越界时定位阶段会把窗口夹回工作区内。
     /// </summary>
     [Setting(SettingsSection.Appearance, SettingEditorKind.Offset, Order = 1)]
     public ScreenOffset SearchBarOffset { get; set; } = ScreenOffset.Default;
+
+    [Setting(SettingsSection.Appearance, SettingEditorKind.Choice, Order = 2)]
+    public SearchBarScreen SearchBarScreen { get; set; } = SearchBarScreen.Primary;
 
     /// <summary>网页搜索使用的默认搜索引擎，可选 baidu/google/bing，默认 baidu。</summary>
     [Setting(SettingsSection.Search, SettingEditorKind.Choice, Order = 0)]
@@ -47,13 +50,25 @@ public sealed class AppSettings
     [Setting(SettingsSection.Shortcuts, SettingEditorKind.ShortcutKey, Order = 9)]
     public string CopyEmojiShortcut { get; set; } = "Ctrl+Shift+C";
 
+    [Setting(SettingsSection.Shortcuts, SettingEditorKind.ShortcutKey, Order = 10)]
+    public string ShowWebSearchShortcut { get; set; } = string.Empty;
+
+    [Setting(SettingsSection.Shortcuts, SettingEditorKind.ShortcutKey, Order = 11)]
+    public string ShowWikipediaShortcut { get; set; } = string.Empty;
+
+    [Setting(SettingsSection.Shortcuts, SettingEditorKind.ShortcutKey, Order = 12)]
+    public string ShowAskAiShortcut { get; set; } = string.Empty;
+
+    [Setting(SettingsSection.Shortcuts, SettingEditorKind.ShortcutKey, Order = 13)]
+    public string ShowDictionaryShortcut { get; set; } = string.Empty;
+
     [Setting(SettingsSection.Emoji, SettingEditorKind.Toggle, Order = 0)]
     public bool EmojiKeepOpenAfterInsert { get; set; }
 
     [Setting(SettingsSection.Emoji, SettingEditorKind.Choice, Order = 1)]
     public EmojiSkinTone EmojiDefaultSkinTone { get; set; } = EmojiSkinTone.Neutral;
 
-    [Setting(SettingsSection.Appearance, SettingEditorKind.Choice, Order = 2)]
+    [Setting(SettingsSection.Appearance, SettingEditorKind.Choice, Order = 3)]
     public EmojiCandidateStyle EmojiCandidateStyle { get; set; } = EmojiCandidateStyle.List;
 
     /// <summary>轻按切换下一模式、长按呼出模式轮盘的单键，默认 Tab。</summary>
@@ -127,4 +142,8 @@ public sealed class AppSettings
         FileTypeFilterKey = SettingFileFilterKeys.Ecdict,
         FileTypePatterns = new[] { "*.txt", "*.csv", "*.gz", "*.zip", "*.ifo", "*" })]
     public string? EcdictFilePath { get; set; }
+
+    /// <summary>仅保存用户打开详情的词头，不记录逐字输入或释义。关闭后清空历史，保留收藏。</summary>
+    [Setting(SettingsSection.Dictionary, SettingEditorKind.Toggle, Order = 2)]
+    public bool RememberDictionaryHistory { get; set; }
 }

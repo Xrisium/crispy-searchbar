@@ -15,6 +15,10 @@ public class BundledEcdictTests
         var apple = index.Search("apple");
         Assert.Equal("apple", apple[0].Word);
         Assert.Contains(apple[0].Senses, sense => sense.Contains("苹果"));
+        Assert.True(apple[0].Senses.Count > 1);
+        Assert.DoesNotContain(@"\n", apple[0].Senses[0]);
+        Assert.Equal("apple", index.Suggest("aple")[0].Word);
+        Assert.Empty(index.Suggest("APPLE!"));
 
         var water = index.Search("water");
         Assert.Equal("water", water[0].Word);

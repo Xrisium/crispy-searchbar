@@ -5,7 +5,7 @@ using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
 using Avalonia.Styling;
 using CrispySearchbar.Core.Configuration;
-using CrispySearchbar.Core.Dictionary;
+using CrispySearchbar.Core.History;
 using CrispySearchbar.Core.Localization;
 using CrispySearchbar.Core.Modes;
 using CrispySearchbar.Dictionary;
@@ -23,10 +23,9 @@ public partial class App : Application
     private MainWindow? _mainWindow;
     private MainWindowViewModel? _viewModel;
     private SettingsWindow? _settingsWindow;
-    private AppDictionaryResources? _dictionaryResources;
-    private Task<DictionaryLoadResult>? _dictionaryLoadTask;
-    private IGlobalHotkeyService? _hotkeyService;
-    private EmojiHotkeyService? _emojiHotkey;
+    private readonly DictionaryPreload _dictionaries = new();
+    private DictionaryNotebook? _notebook;
+    private GlobalHotkeys _hotkeys = null!;
     private EmojiModeViewModel? _emojiViewModel;
     private IGlobalMouseWheelService? _mouseWheelService;
     private TrayIconService? _trayIconService;
@@ -53,14 +52,8 @@ public partial class App : Application
             _fullscreenAppDetector = FullscreenAppDetectorFactory.Create();
             var shortcuts = ShortcutCatalog.Create(_settings);
             var modes = SearchModeCatalog.Create(_settings, _strings);
-            // 启动即后台加载两套词典资源；仅在配置里的词典路径改变时重建加载任务。
-            _dictionaryResources = new AppDictionaryResources(
-                _strings,
-                _settings.DictionaryFilePath,
-                _settings.EcdictFilePath);
-            _dictionaryLoadTask = _dictionaryResources.LoadAsync(CancellationToken.None);
-            _emojiViewModel = new EmojiModeViewModel(_strings, _settings,
-                Task.Run(EmojiResources.LoadIndex), new EmojiHistoryStore(), new EmojiImageCache());
+            ConfigureResources(modes);
+            _notebook = new DictionaryNotebook();
             _viewModel = new MainWindowViewModel(
                 _strings,
                 modes,
@@ -70,7 +63,10 @@ public partial class App : Application
                     _strings.DictionaryEmptyHint,
                     shortcuts,
                     _strings.SettingsTexts.ShortcutUnsetText),
-                loadDictionary: () => _dictionaryLoadTask, emoji: _emojiViewModel);
+                emoji: _emojiViewModel,
+                loadDirection: _dictionaries.Get,
+                dictionaryNotebook: _notebook,
+                rememberDictionaryHistory: _settings.RememberDictionaryHistory);
             var mainWindow = new MainWindow { DataContext = _viewModel };
             _mainWindow = mainWindow;
             _mouseWheelService = GlobalMouseWheelServiceFactory.Create();
@@ -78,29 +74,25 @@ public partial class App : Application
             mainWindow.ApplyConfiguration(
                 shortcuts,
                 _settings.HideOnEscape,
-                _settings.SearchBarOffset);
+                _settings.SearchBarOffset,
+                _settings.SearchBarScreen);
 
             // 托盘常驻：没有窗口时也不退出，退出由托盘菜单显式触发。
             desktop.MainWindow = mainWindow;
             desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
-            _hotkeyService = GlobalHotkeyServiceFactory.Create();
-            _hotkeyService.Pressed += ToggleSearchBarFromHotkey;
-            if (shortcuts.TryGetBinding(ShortcutAction.ToggleVisibility, out var initialGlobal))
-            {
-                _hotkeyService.TryStart(initialGlobal);
-            }
-
-            _emojiHotkey = new EmojiHotkeyService(() => _settings.SkipWhenFullscreenAppActive
-                && _fullscreenAppDetector?.IsFullscreenAppActive() == true);
-            _emojiHotkey.Pressed += ToggleEmoji;
-            ApplyEmojiHotkey(shortcuts);
-
+            _hotkeys = new GlobalHotkeys(
+                action => action == ShortcutAction.ShowEmoji
+                    ? new EmojiHotkeyService(ShouldSkipFullscreen)
+                    : GlobalHotkeyServiceFactory.Create(),
+                OnGlobalHotkey);
             _trayIconService = new TrayIconService(
                 _strings,
                 ToggleSearchBarFromTray,
                 OpenSettingsWindow,
+                OpenShortcutSettings,
                 ExitApplication);
+            ApplyHotkeys(shortcuts, modes);
 
             // 开机自启只驻留托盘；普通启动仍直接显示并聚焦输入框。
             if (!IsAutostartLaunch())
@@ -122,33 +114,12 @@ public partial class App : Application
     private void ApplyConfiguration(AppSettings settings)
     {
         var shortcuts = ShortcutCatalog.Create(settings);
-        _hotkeyService?.TryApply(shortcuts.TryGetBinding(
-            ShortcutAction.ToggleVisibility,
-            out var globalBinding)
-            ? globalBinding
-            : null);
-
-        var dictionaryPathsChanged =
-            !SameNormalizedPath(_settings.DictionaryFilePath, settings.DictionaryFilePath)
-            || !SameNormalizedPath(_settings.EcdictFilePath, settings.EcdictFilePath);
 
         _settings = settings;
         _strings = TranslationCatalog.Default.Resolve(settings.Language);
-        _emojiViewModel?.ApplyConfiguration(_strings, settings);
-        ApplyEmojiHotkey(shortcuts);
         ApplyTheme(settings.Theme);
-
-        if (dictionaryPathsChanged)
-        {
-            _dictionaryResources = new AppDictionaryResources(
-                _strings,
-                settings.DictionaryFilePath,
-                settings.EcdictFilePath);
-            _dictionaryLoadTask = _dictionaryResources.LoadAsync(CancellationToken.None);
-            _viewModel?.ReloadDictionarySource(() => _dictionaryLoadTask);
-        }
-
         var modes = SearchModeCatalog.Create(settings, _strings);
+        ConfigureResources(modes);
         var dictionaryEmptyHint = ShortcutTextFormatter.Format(
             _strings.DictionaryEmptyHint,
             shortcuts,
@@ -157,12 +128,20 @@ public partial class App : Application
             _strings,
             modes,
             clearQueryOnHide: settings.ClearQueryOnHide,
-            dictionaryEmptyHint: dictionaryEmptyHint);
+            dictionaryEmptyHint: dictionaryEmptyHint,
+            rememberDictionaryHistory: settings.RememberDictionaryHistory);
         _mainWindow?.ApplyConfiguration(
             shortcuts,
             settings.HideOnEscape,
-            settings.SearchBarOffset);
-        _trayIconService?.UpdateStrings(_strings);
+            settings.SearchBarOffset,
+            settings.SearchBarScreen);
+        ApplyHotkeys(shortcuts, modes);
+    }
+
+    private void OpenShortcutSettings()
+    {
+        OpenSettingsWindow();
+        _settingsWindow?.ShowShortcut(_hotkeys.FirstFailure ?? ShortcutAction.ToggleVisibility);
     }
 
     private void OpenSettingsWindow()
@@ -180,15 +159,12 @@ public partial class App : Application
 
         var probe = GlobalHotkeyProbeFactory.Create();
         var window = new SettingsWindow(
-            candidate => ShortcutParser.TryParse(candidate, out var parsed) && EmojiHotkeyService.IsShellEmojiBinding(parsed)
+            (action, candidate) => action == ShortcutAction.ShowEmoji
+                && ShortcutParser.TryParse(candidate, out var parsed) && EmojiHotkeyService.IsShellEmojiBinding(parsed)
                 ? EmojiHotkeyService.CanInstallShellHook() : probe.CanRegister(candidate),
-            candidate => (_emojiHotkey?.IsRegistered == true && string.Equals(_emojiHotkey.CurrentBinding?.ToStorageString(), candidate, StringComparison.OrdinalIgnoreCase))
-                || _hotkeyService?.IsRegistered == true
-                && string.Equals(
-                    _hotkeyService.CurrentBinding?.ToStorageString(),
-                    candidate,
-                    StringComparison.OrdinalIgnoreCase),
-            enabled => _startupRegistrationService?.TrySetEnabled(enabled) ?? true);
+            _hotkeys.IsRegistered,
+            enabled => _startupRegistrationService?.TrySetEnabled(enabled) ?? true,
+            hotkeyWarning: _hotkeys.GetWarning);
         window.SettingsSaved += OnSettingsSaved;
         window.Closed += (_, _) =>
         {
@@ -206,18 +182,24 @@ public partial class App : Application
         _settingsWindow?.ReloadFromConfiguration(_settings, _strings);
     }
 
-    private static bool SameNormalizedPath(string? left, string? right)
+    private void ConfigureResources(IReadOnlyList<SearchMode> modes)
     {
-        var normalizedLeft = string.IsNullOrWhiteSpace(left)
-            ? null
-            : Path.GetFullPath(left);
-        var normalizedRight = string.IsNullOrWhiteSpace(right)
-            ? null
-            : Path.GetFullPath(right);
-        return string.Equals(
-            normalizedLeft,
-            normalizedRight,
-            StringComparison.OrdinalIgnoreCase);
+        _dictionaries.Apply(_strings, _settings, modes.Any(mode => mode.Key == ModePreferenceDefaults.Dictionary));
+        if (!modes.Any(mode => mode.Key == ModePreferenceDefaults.Emoji))
+        {
+            _emojiViewModel?.Dispose();
+            _emojiViewModel = null;
+        }
+        else if (_emojiViewModel is null)
+        {
+            _emojiViewModel = new EmojiModeViewModel(_strings, _settings,
+                Task.Run(EmojiResources.LoadIndex), new EmojiHistoryStore(), new EmojiImageCache());
+        }
+        else
+        {
+            _emojiViewModel.ApplyConfiguration(_strings, _settings);
+        }
+        _viewModel?.SetEmoji(_emojiViewModel);
     }
 
     private void ApplyTheme(ThemePreference preference)
@@ -238,35 +220,38 @@ public partial class App : Application
                 StartupRegistrationCommand.AutostartArgument,
                 StringComparison.OrdinalIgnoreCase));
 
-    private void ApplyEmojiHotkey(ShortcutCatalog shortcuts)
+    private void ApplyHotkeys(ShortcutCatalog shortcuts, IReadOnlyList<SearchMode> modes)
     {
-        if (_emojiHotkey is null)
-            return;
-        var enabled = ModePreferenceNormalizer.Normalize(_settings.ModePreferences)
-            .Any(p => p.Key == ModePreferenceDefaults.Emoji && p.Enabled);
-        var binding = enabled && shortcuts.TryGetBinding(ShortcutAction.ShowEmoji, out var value) ? value : null;
-        if (!_emojiHotkey.TryApply(binding))
-            _viewModel?.SetApplicationWarning(_strings.Emoji.HotkeyFailed);
-        else
-            _viewModel?.SetApplicationWarning("");
+        _hotkeys.Apply(shortcuts, modes, _strings);
+        _viewModel?.SetApplicationWarning(_hotkeys.Warning);
+        _trayIconService?.UpdateStrings(_strings, _hotkeys.ActiveToggle, _hotkeys.Warning);
     }
-    private void ToggleEmoji()
+
+    private bool ShouldSkipFullscreen()
+        => _settings.SkipWhenFullscreenAppActive && _fullscreenAppDetector?.IsFullscreenAppActive() == true;
+
+    private void OnGlobalHotkey(ShortcutAction action, ShortcutBinding active)
     {
-        if (_mainWindow is null || _viewModel is null)
+        if (_settingsWindow?.TryCaptureGlobalShortcut(active) == true || _mainWindow is null || _viewModel is null)
             return;
-        if (_mainWindow.IsVisible && _mainWindow.IsActive && _viewModel.IsEmojiMode)
+        if (action == ShortcutAction.ToggleVisibility)
+        {
+            ToggleSearchBar(suppressWhenFullscreen: _settings.SkipWhenFullscreenAppActive);
+            return;
+        }
+        if (ShortcutDefaults.GetModeKey(action) is not { } key || ShouldSkipFullscreen())
+            return;
+        if (action == ShortcutAction.ShowEmoji && _mainWindow.IsVisible && _mainWindow.IsActive && _viewModel.IsEmojiMode)
         {
             _mainWindow.HideToTray();
             return;
         }
-        if (!_viewModel.SelectMode(ModePreferenceDefaults.Emoji))
-            return;
-        _mainWindow.ShowFromTray();
+        var selected = action == ShortcutAction.ShowEmoji
+            ? _viewModel.SelectTemporaryEmojiMode()
+            : _viewModel.SelectMode(key);
+        if (selected)
+            _mainWindow.ShowFromTray();
     }
-
-    private void ToggleSearchBarFromHotkey()
-        => ToggleSearchBar(
-            suppressWhenFullscreen: _settings.SkipWhenFullscreenAppActive);
 
     private void ToggleSearchBarFromTray()
         => ToggleSearchBar(suppressWhenFullscreen: false);
@@ -295,19 +280,13 @@ public partial class App : Application
 
     private void ExitApplication()
     {
-        _emojiHotkey?.Dispose();
+        _hotkeys?.Dispose();
+        _notebook?.PendingWrite.Wait(TimeSpan.FromSeconds(1));
         _emojiViewModel?.Dispose();
         if (_mouseWheelService is not null)
         {
             _mouseWheelService.Dispose();
             _mouseWheelService = null;
-        }
-
-        if (_hotkeyService is not null)
-        {
-            _hotkeyService.Pressed -= ToggleSearchBarFromHotkey;
-            _hotkeyService.Dispose();
-            _hotkeyService = null;
         }
 
         _trayIconService?.Dispose();

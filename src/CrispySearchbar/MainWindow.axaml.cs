@@ -26,11 +26,13 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _modeKeyHoldTimer;
     private ShortcutCatalog _shortcuts = ShortcutCatalog.Default;
     private ScreenOffset _searchBarOffset = ScreenOffset.Default;
+    private SearchBarScreen _searchBarScreen = SearchBarScreen.Primary;
+    private bool? _overlaysAbove;
     private EmojiInputCoordinator _emojiInput;
     private bool _allowClose;
     private bool _hideOnEscape = true;
-    private bool _modeKeyDown;
-    private bool _modeWheelOpened;
+    private string? _heldModeKey;
+    private bool _reverseModeSwitch;
     private bool _suppressModeKeyRelease;
     private DateTime _lastActivatedUtc = DateTime.MinValue;
     private IGlobalMouseWheelService? _mouseWheelService;
@@ -51,6 +53,9 @@ public partial class MainWindow : Window
         AddHandler(KeyDownEvent, OnKeyDown, RoutingStrategies.Tunnel);
         AddHandler(KeyUpEvent, OnKeyUp, RoutingStrategies.Tunnel);
         AddHandler(PointerPressedEvent, OnWindowPointerPressed, RoutingStrategies.Tunnel);
+        AddHandler(PointerReleasedEvent, OnWindowPointerReleased, RoutingStrategies.Tunnel, handledEventsToo: true);
+        ModeWheelList.AddHandler(PointerReleasedEvent, OnModeWheelItemPointerReleased,
+            RoutingStrategies.Bubble, handledEventsToo: true);
         // 候选词条点击：挂在候选列表上并用 handledEventsToo。
         // 浮层里的指针事件到达行模板（StackPanel）前已被上层标记为已处理，且行模板不在
         // 路由事件路径上，因此 XAML 里订阅模板元素永远不会触发；这里在列表中统一处理。
@@ -112,7 +117,8 @@ public partial class MainWindow : Window
     public void ApplyConfiguration(
         ShortcutCatalog shortcuts,
         bool hideOnEscape,
-        ScreenOffset searchBarOffset)
+        ScreenOffset searchBarOffset,
+        SearchBarScreen searchBarScreen = SearchBarScreen.Primary)
     {
         ArgumentNullException.ThrowIfNull(shortcuts);
 
@@ -123,10 +129,15 @@ public partial class MainWindow : Window
 
         _hideOnEscape = hideOnEscape;
         _searchBarOffset = searchBarOffset;
+        _searchBarScreen = searchBarScreen;
         CancelModeKeyHold();
+        ViewModel.CancelModeWheel();
 
         // 位置改动立即生效：搜索框可见时当场移动，隐藏时下次呼出使用新位置。
-        ApplySearchBarPosition();
+        if (IsVisible)
+        {
+            ApplySearchBarPosition(SearchBarScreenSelector.Resolve(Screens, _searchBarScreen));
+        }
     }
 
     /// <summary>隐藏到托盘；应用保持运行，等待全局快捷键或托盘菜单唤回。</summary>
@@ -146,9 +157,13 @@ public partial class MainWindow : Window
     {
         _emojiInput.Cancel();
         _emojiInput.CaptureTarget(preserveExisting: IsVisible && IsActive);
+        CancelModeKeyHold();
+        ViewModel.CancelModeWheel();
+        // 必须在 Show/Activate 前取得原前台窗口的屏幕，两次摆放都使用同一屏幕。
+        var screen = SearchBarScreenSelector.Resolve(Screens, _searchBarScreen);
         // 先摆好位置再显示，避免启动瞬间出现在系统默认位置后跳动；
         // 显示后再应用一次，覆盖平台窗口刚创建时可能忽略初始坐标的情况。
-        ApplySearchBarPosition();
+        ApplySearchBarPosition(screen);
 
         if (!IsVisible)
         {
@@ -160,7 +175,7 @@ public partial class MainWindow : Window
             WindowState = WindowState.Normal;
         }
 
-        ApplySearchBarPosition();
+        ApplySearchBarPosition(screen);
         Activate();
         QueryBox.Focus();
         QueryBox.CaretIndex = QueryBox.Text?.Length ?? 0;
@@ -170,12 +185,12 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 把窗口摆到主显示器工作区：默认居中，叠加配置的 DIP 偏移，最后整体夹回工作区内。
-    /// 主显示器不可用（例如无头测试）时保持系统默认位置，行为与改动前一致。
+    /// 在目标显示器工作区居中，叠加配置的 DIP 偏移，最后整体夹回工作区内。
+    /// 无可用显示器时保持系统默认位置。
     /// </summary>
-    private void ApplySearchBarPosition()
+    private void ApplySearchBarPosition(Avalonia.Platform.Screen? screen)
     {
-        if (Screens.Primary is not { } screen)
+        if (screen is null)
         {
             return;
         }
@@ -191,8 +206,14 @@ public partial class MainWindow : Window
             screen.Scaling,
             _searchBarOffset);
 
-        Position = new PixelPoint(placement.X, placement.Y);
-        ApplyOverlayDirection(placement.OverlaysAbove);
+        var target = new PixelPoint(placement.X, placement.Y);
+        if (Position != target)
+            Position = target;
+        if (_overlaysAbove != placement.OverlaysAbove)
+        {
+            _overlaysAbove = placement.OverlaysAbove;
+            ApplyOverlayDirection(placement.OverlaysAbove);
+        }
     }
 
     /// <summary>
@@ -221,6 +242,9 @@ public partial class MainWindow : Window
     /// <summary>鼠标点击其它窗口/桌面使搜索框失焦时，按“点击外部即隐藏”收起。</summary>
     private void OnDeactivated(object? sender, EventArgs e)
     {
+        // 即使在刚呼出的宽限期内失焦，也不能继续拦截其它窗口的滚轮。
+        CancelModeKeyHold();
+        ViewModel.CancelModeWheel();
         // 短暂宽限期避免窗口刚 Show 时被其它前台窗口抢焦点导致立即隐藏。
         if (IsVisible
             && !_emojiInput.IsBusy
@@ -249,10 +273,9 @@ public partial class MainWindow : Window
         Hide();
     }
 
-    /// <summary>鼠标左键在候选行上释放时打开对应词条详情。</summary>
-    private void OnEmojiSelectionChanged(object? sender, SelectionChangedEventArgs e)
+    private void OnCandidateSelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
-        if (sender is ListBox { SelectedItem: { } selected } list)
+        if (sender is ListBox { IsVisible: true, SelectedItem: { } selected } list)
             list.ScrollIntoView(selected);
     }
 
@@ -309,7 +332,7 @@ public partial class MainWindow : Window
     {
         if (e.InitialPressMouseButton == MouseButton.Left
             && e.Source is Visual source
-            && source.FindAncestorOfType<ListBoxItem>() is { DataContext: DictionaryCandidateViewModel candidate })
+            && (source as ListBoxItem ?? source.FindAncestorOfType<ListBoxItem>()) is { DataContext: DictionaryCandidateViewModel candidate })
         {
             ViewModel.OpenDictionaryCandidate(candidate);
             e.Handled = true;
@@ -322,8 +345,33 @@ public partial class MainWindow : Window
         e.Handled = true;
     }
 
+    private void OnDictionaryFavoriteClick(object? sender, RoutedEventArgs e) => ViewModel.ToggleDictionaryFavorite();
+
+    private void OnClearDictionaryHistoryClick(object? sender, RoutedEventArgs e) => ViewModel.ClearDictionaryHistory();
+
+    private void OnDictionaryBackClick(object? sender, RoutedEventArgs e)
+    {
+        ViewModel.CloseDictionaryDetail();
+        QueryBox.Focus();
+    }
+
+    private void OnDictionaryWordClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string word })
+        {
+            ViewModel.LookupDictionaryWord(word);
+            QueryBox.Focus();
+            QueryBox.CaretIndex = word.Length;
+        }
+    }
+
     private void OnDictionaryPopupPointerPressed(object? sender, PointerPressedEventArgs e)
     {
+        // 释义需保留拖选和 Ctrl+C 的焦点。
+        if (e.Source is SelectableTextBlock
+            || e.Source is Visual source && source.FindAncestorOfType<SelectableTextBlock>() is not null)
+            return;
+
         // 鼠标只是候补：点击浮层后立即把输入焦点还给搜索框。
         Dispatcher.UIThread.Post(() =>
         {
@@ -335,18 +383,18 @@ public partial class MainWindow : Window
     private void OnModeKeyHoldTimerTick(object? sender, EventArgs e)
     {
         _modeKeyHoldTimer.Stop();
-        if (!_modeKeyDown || _suppressModeKeyRelease)
+        if (_heldModeKey is null || _suppressModeKeyRelease)
         {
             return;
         }
 
         ViewModel.OpenModeWheel();
-        _modeWheelOpened = true;
     }
 
     private void OnKeyDown(object? sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Escape && e.KeyModifiers == KeyModifiers.None)
+        if (e.Key == Key.Escape && (e.KeyModifiers == KeyModifiers.None
+            || (ViewModel.IsModeWheelOpen && _reverseModeSwitch && e.KeyModifiers == KeyModifiers.Shift)))
         {
             if (ViewModel.IsModeWheelOpen)
             {
@@ -361,6 +409,13 @@ public partial class MainWindow : Window
                 return;
             }
 
+            if (ViewModel.IsDictionaryMode && ViewModel.CloseDictionaryDetail())
+            {
+                QueryBox.Focus();
+                e.Handled = true;
+                return;
+            }
+
             if (_hideOnEscape)
             {
                 HideToTray();
@@ -370,16 +425,9 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (IsModeSwitchKey(e.Key, e.KeyModifiers))
-        {
-            OnModeSwitchKeyDown(e);
-            return;
-        }
-
         if (ShortcutInputMapper.TryCreate(e.Key, e.KeyModifiers, out var pressed)
-            && _shortcuts.FindAction(pressed) is { } action)
+            && TryHandleShortcut(pressed, e))
         {
-            HandleShortcutAction(action, e);
             return;
         }
 
@@ -398,51 +446,78 @@ public partial class MainWindow : Window
     }
 
     private void OnKeyUp(object? sender, KeyEventArgs e)
+        => ReleaseModeKey(ShortcutInputMapper.ToKeyToken(e.Key), e);
+
+    private void ReleaseModeKey(string? key, RoutedEventArgs e)
     {
-        if (!_modeKeyDown || !IsModeSwitchKey(e.Key, e.KeyModifiers))
+        // 仅配对主键，允许 Shift 在主键之前松开，或在按下之后才被按住。
+        if (_heldModeKey is null || _heldModeKey != key)
         {
             return;
         }
 
-        _modeKeyHoldTimer.Stop();
         e.Handled = true;
-
-        var opened = _modeWheelOpened;
+        var reverse = _reverseModeSwitch;
         var suppress = _suppressModeKeyRelease;
-        _modeKeyDown = false;
-        _modeWheelOpened = false;
-        _suppressModeKeyRelease = false;
+        CancelModeKeyHold();
 
         if (suppress)
         {
             return;
         }
 
-        if (opened)
+        if (ViewModel.IsModeWheelOpen)
         {
             ViewModel.CommitModeWheel();
         }
         else
         {
-            ViewModel.CycleMode();
+            ViewModel.CycleMode(reverse);
         }
     }
 
-    private void OnModeSwitchKeyDown(KeyEventArgs e)
+    private bool TryHandleShortcut(ShortcutBinding pressed, RoutedEventArgs e)
     {
-        _emojiInput.Cancel();
-        e.Handled = true;
-        if (_modeKeyDown)
+        if (_heldModeKey == pressed.Key)
         {
-            // 按住期间的系统自动重复：轮盘打开后忽略，未到阈值时保持计时。
-            return;
+            // 系统自动重复不能重启长按计时或触发其它组合键。
+            e.Handled = true;
+            return true;
         }
 
-        _modeKeyDown = true;
-        _modeWheelOpened = false;
-        _suppressModeKeyRelease = false;
-        _modeKeyHoldTimer.Stop();
-        _modeKeyHoldTimer.Start();
+        var action = _shortcuts.FindAction(pressed);
+        // 长按 Shift+模式键时，不必先松开 Shift 才能用方向键和执行键。
+        if (action is null && ViewModel.IsModeWheelOpen && _reverseModeSwitch
+            && pressed.Modifiers == ShortcutModifiers.Shift)
+        {
+            var unshifted = _shortcuts.FindAction(pressed with { Modifiers = ShortcutModifiers.None });
+            if (unshifted is ShortcutAction.SelectPrevious or ShortcutAction.SelectNext or ShortcutAction.Execute)
+                action = unshifted;
+        }
+
+        // 显式绑定具有优先权，例如用户把 Shift+Tab 设为另一项操作。
+        var reverse = action is null && pressed.Modifiers == ShortcutModifiers.Shift
+            && _shortcuts.TryGetBinding(ShortcutAction.CycleMode, out var modeKey)
+            && modeKey.Modifiers == ShortcutModifiers.None && modeKey.Key == pressed.Key;
+        if (action == ShortcutAction.CycleMode || reverse)
+        {
+            _emojiInput.Cancel();
+            e.Handled = true;
+            _heldModeKey = pressed.Key;
+            _reverseModeSwitch = reverse;
+            _suppressModeKeyRelease = ViewModel.IsModeWheelOpen;
+            if (ViewModel.IsModeWheelOpen)
+                ViewModel.MoveModeWheelSelection(reverse ? -1 : 1);
+            else
+                _modeKeyHoldTimer.Start();
+            return true;
+        }
+
+        if (action is null || ShortcutDefaults.IsGlobal(action.Value))
+            return false;
+
+        HandleShortcutAction(action.Value, e);
+        return true;
     }
 
     private void HandleShortcutAction(ShortcutAction action, RoutedEventArgs e)
@@ -507,8 +582,7 @@ public partial class MainWindow : Window
                 break;
             case ShortcutAction.Execute:
                 ViewModel.CommitModeWheel();
-                _modeWheelOpened = false;
-                _suppressModeKeyRelease = _modeKeyDown;
+                _suppressModeKeyRelease = _heldModeKey is not null;
                 break;
             default:
                 return;
@@ -517,38 +591,40 @@ public partial class MainWindow : Window
         e.Handled = true;
     }
 
-    private bool IsModeSwitchKey(Key key, KeyModifiers modifiers)
-        => modifiers == KeyModifiers.None
-            && _shortcuts.TryGetBinding(ShortcutAction.CycleMode, out var binding)
-            && binding.Modifiers == ShortcutModifiers.None
-            && string.Equals(
-                binding.Key,
-                ShortcutInputMapper.ToKeyToken(key),
-                StringComparison.Ordinal);
-
     private void CancelModeKeyHold()
     {
         _modeKeyHoldTimer.Stop();
-        _modeKeyDown = false;
-        _modeWheelOpened = false;
+        _heldModeKey = null;
+        _reverseModeSwitch = false;
         _suppressModeKeyRelease = false;
     }
 
     private void CancelModeWheelAndSuppressModeKeyRelease()
     {
         ViewModel.CancelModeWheel();
-        _modeWheelOpened = false;
-        _suppressModeKeyRelease = _modeKeyDown;
+        _suppressModeKeyRelease = _heldModeKey is not null;
     }
 
-    private void OnModeWheelItemPointerPressed(object? sender, PointerPressedEventArgs e)
+    private void OnModeButtonClick(object? sender, RoutedEventArgs e)
     {
-        if (sender is Control { DataContext: SearchMode mode }
-            && e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+        QueryBox.Focus();
+        if (ViewModel.IsModeWheelOpen)
+            CancelModeWheelAndSuppressModeKeyRelease();
+        else
+        {
+            _emojiInput.Cancel();
+            ViewModel.OpenModeWheel();
+        }
+    }
+
+    private void OnModeWheelItemPointerReleased(object? sender, PointerReleasedEventArgs e)
+    {
+        if (e.InitialPressMouseButton == MouseButton.Left && e.Source is Visual source
+            && (source as ListBoxItem ?? source.FindAncestorOfType<ListBoxItem>()) is { DataContext: SearchMode mode })
         {
             ViewModel.CommitModeWheel(mode);
-            _modeWheelOpened = false;
-            _suppressModeKeyRelease = _modeKeyDown;
+            _suppressModeKeyRelease = _heldModeKey is not null;
+            QueryBox.Focus();
             e.Handled = true;
         }
     }
@@ -593,18 +669,24 @@ public partial class MainWindow : Window
     private void OnWindowPointerPressed(object? sender, PointerPressedEventArgs e)
     {
         var properties = e.GetCurrentPoint(this).Properties;
-        if (!properties.IsXButton1Pressed && !properties.IsXButton2Pressed)
+        if (properties.IsLeftButtonPressed && ViewModel.IsModeWheelOpen && e.Source is Visual source
+            && source != ModeButton && !ModeButton.IsVisualAncestorOf(source)
+            && source != ModeWheelList && !ModeWheelList.IsVisualAncestorOf(source))
         {
-            return;
+            CancelModeWheelAndSuppressModeKeyRelease();
         }
 
-        if (ShortcutInputMapper.TryCreatePointer(e.KeyModifiers, properties, out var pressed)
-            && _shortcuts.FindAction(pressed) is { } action
-            && action is not (ShortcutAction.ToggleVisibility or ShortcutAction.ShowEmoji))
+        if (properties.PointerUpdateKind is PointerUpdateKind.XButton1Pressed or PointerUpdateKind.XButton2Pressed
+            && ShortcutInputMapper.TryCreatePointer(e.KeyModifiers, properties, out var pressed))
         {
-            // 全局呼出/隐藏由系统热键处理；框内动作在这里直接分发。
-            HandleShortcutAction(action, e);
+            TryHandleShortcut(pressed, e);
         }
+    }
+
+    private void OnWindowPointerReleased(object? sender, PointerReleasedEventArgs e)
+    {
+        if (e.InitialPressMouseButton is MouseButton.XButton1 or MouseButton.XButton2)
+            ReleaseModeKey(e.InitialPressMouseButton.ToString(), e);
     }
 
     private void OnCapsulePointerWheelChanged(object? sender, PointerWheelEventArgs e) => OnModeWheelScrolled(e);
@@ -616,11 +698,10 @@ public partial class MainWindow : Window
         if (!ViewModel.IsModeWheelOpen)
         {
             // 模式键按住期间滚动：立即呼出轮盘，并把这次滚动用于移动高亮。
-            if (_modeKeyDown && !_suppressModeKeyRelease)
+            if (_heldModeKey is not null && !_suppressModeKeyRelease)
             {
                 _modeKeyHoldTimer.Stop();
                 ViewModel.OpenModeWheel();
-                _modeWheelOpened = true;
             }
             else
             {

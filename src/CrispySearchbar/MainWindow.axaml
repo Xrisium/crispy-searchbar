@@ -88,12 +88,23 @@
           </TextBox.Template>
         </TextBox>
 
-        <Border Grid.Column="1"
+        <Button x:Name="ModeButton"
+                Grid.Column="1"
                 Margin="6,0,8,0"
                 Padding="12,5"
                 VerticalAlignment="Center"
+                Focusable="False"
+                Cursor="Hand"
+                AutomationProperties.Name="{Binding CurrentMode.Title}"
+                Click="OnModeButtonClick"
+                BorderThickness="0"
                 CornerRadius="999"
                 Background="{DynamicResource HoverBrush}">
+          <Button.Styles>
+            <Style Selector="Button:pointerover /template/ ContentPresenter">
+              <Setter Property="Background" Value="{DynamicResource SelectionBrush}" />
+            </Style>
+          </Button.Styles>
           <StackPanel Orientation="Horizontal"
                       Spacing="6"
                       VerticalAlignment="Center">
@@ -107,7 +118,7 @@
                        VerticalAlignment="Center"
                        Foreground="{DynamicResource TextSecondaryBrush}" />
           </StackPanel>
-        </Border>
+        </Button>
       </Grid>
     </Border>
 
@@ -128,16 +139,31 @@
            VerticalOffset="10"
            IsLightDismissEnabled="False">
       <Border Width="640"
-             PointerPressed="OnDictionaryPopupPointerPressed"
+              PointerPressed="OnDictionaryPopupPointerPressed"
               Background="{DynamicResource SearchSurfaceBrush}"
               BorderBrush="{DynamicResource SearchSurfaceBorderBrush}"
               BorderThickness="1"
               CornerRadius="18"
               BoxShadow="0 0 0 0 Transparent">
         <Border CornerRadius="18" ClipToBounds="True">
-        <Grid>
+        <Grid RowDefinitions="Auto,Auto">
+          <Grid.Styles>
+            <Style Selector="Button.wordAction">
+              <Setter Property="Background" Value="{DynamicResource HoverBrush}" />
+              <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+              <Setter Property="CornerRadius" Value="8" />
+              <Setter Property="FontSize" Value="12" />
+              <Setter Property="Focusable" Value="False" />
+              <Setter Property="Padding" Value="9,5" />
+              <Setter Property="Cursor" Value="Hand" />
+            </Style>
+            <Style Selector="Button.wordAction:pointerover /template/ ContentPresenter">
+              <Setter Property="Background" Value="{DynamicResource SelectionBrush}" />
+              <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+            </Style>
+          </Grid.Styles>
           <!-- 候选列表 / 空状态提示 -->
-          <Grid IsVisible="{Binding IsDictionaryPanelOpen}">
+          <Grid IsVisible="{Binding IsDictionaryPanelOpen}" RowDefinitions="Auto,Auto">
             <TextBlock Text="{Binding DictionaryHint}"
                        IsVisible="{Binding ShowDictionaryHint}"
                        Margin="20,16"
@@ -150,6 +176,7 @@
                      ItemsSource="{Binding DictionaryCandidates}"
                      IsVisible="{Binding HasDictionaryCandidates}"
                      SelectedIndex="{Binding DictionarySelectedIndex, Mode=TwoWay}"
+                     SelectionChanged="OnCandidateSelectionChanged"
                      Background="Transparent"
                      BorderThickness="0"
                      Padding="4"
@@ -188,6 +215,25 @@
                 </DataTemplate>
               </ListBox.ItemTemplate>
             </ListBox>
+            <Button Grid.Row="1" Classes="wordAction" Content="{Binding DictionaryTexts.ClearHistory}"
+                    Margin="16,2,16,10" HorizontalAlignment="Right" IsVisible="{Binding CanClearDictionaryHistory}"
+                    Click="OnClearDictionaryHistoryClick" />
+            <Grid Grid.Row="1" IsVisible="{Binding HasDictionarySuggestions}" ColumnDefinitions="Auto,*"
+                  Margin="16,2,16,10">
+              <TextBlock Text="{Binding DictionaryTexts.Suggestions}" Foreground="{DynamicResource TextSecondaryBrush}"
+                         FontSize="12" VerticalAlignment="Center" Margin="0,0,6,0" />
+              <ItemsControl Grid.Column="1" ItemsSource="{Binding DictionarySuggestions}">
+                <ItemsControl.ItemsPanel>
+                  <ItemsPanelTemplate><WrapPanel /></ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="x:String">
+                    <Button Classes="wordAction" Tag="{Binding}" Margin="0,2,6,2"
+                            Content="{Binding}" Click="OnDictionaryWordClick" />
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </Grid>
           </Grid>
 
           <!-- 详情卡片：不另开系统窗口，保持在当前窗口浮层内。 -->
@@ -195,25 +241,47 @@
                         IsVisible="{Binding IsDictionaryDetailOpen}"
                         HorizontalScrollBarVisibility="Disabled">
             <StackPanel Margin="18,16" Spacing="10">
-              <StackPanel Spacing="2">
-                <TextBlock Text="{Binding DictionaryDetailTitle}"
-                           FontSize="20"
-                           FontWeight="600"
-                           Foreground="{DynamicResource TextPrimaryBrush}" />
-                <TextBlock Text="{Binding DictionaryDetailSubtitle}"
-                           IsVisible="{Binding DictionaryDetailHasSubtitle}"
-                           FontSize="13"
-                           Foreground="{DynamicResource TextSecondaryBrush}" />
-              </StackPanel>
+              <Grid ColumnDefinitions="*,Auto,Auto">
+                <StackPanel Spacing="2" Margin="0,0,8,0">
+                  <SelectableTextBlock Text="{Binding DictionaryDetailTitle}"
+                                       FontSize="20" FontWeight="600" TextWrapping="Wrap"
+                                       Foreground="{DynamicResource TextPrimaryBrush}" />
+                  <SelectableTextBlock Text="{Binding DictionaryDetailSubtitle}"
+                                       IsVisible="{Binding DictionaryDetailHasSubtitle}"
+                                       FontSize="13" TextWrapping="Wrap"
+                                       Foreground="{DynamicResource TextSecondaryBrush}" />
+                </StackPanel>
+                <Button Grid.Column="1" x:Name="DictionaryFavoriteButton" Classes="wordAction"
+                        Content="{Binding DictionaryFavoriteAction}" IsVisible="{Binding HasDictionaryNotebook}"
+                        Click="OnDictionaryFavoriteClick" Margin="0,0,8,0" VerticalAlignment="Top" />
+                <Button Grid.Column="2" Classes="wordAction" Content="{Binding DictionaryTexts.Back}"
+                        Click="OnDictionaryBackClick" VerticalAlignment="Top" />
+              </Grid>
 
               <Border Height="1"
                       Background="{DynamicResource DividerBrush}" />
 
-              <TextBlock Text="{Binding DictionaryDetailDefinitionText}"
-                         FontSize="13"
-                         Foreground="{DynamicResource TextPrimaryBrush}"
-                         TextWrapping="Wrap"
-                         LineHeight="21" />
+              <SelectableTextBlock x:Name="DictionaryDefinition" Text="{Binding DictionaryDetailDefinitionText}"
+                                   FontSize="13" SelectionBrush="{DynamicResource SelectionBrush}"
+                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                   TextWrapping="Wrap" LineHeight="21" />
+
+              <ItemsControl IsVisible="{Binding HasDictionaryForms}" ItemsSource="{Binding DictionaryForms}">
+                <ItemsControl.ItemsPanel>
+                  <ItemsPanelTemplate><WrapPanel /></ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:DictionaryWordForm">
+                    <Button Classes="wordAction" Tag="{Binding Word}" Margin="0,2,6,2"
+                            Click="OnDictionaryWordClick">
+                      <StackPanel Orientation="Horizontal" Spacing="6">
+                        <TextBlock Text="{Binding Label}" />
+                        <TextBlock Text="{Binding Word}" Foreground="{DynamicResource LinkBrush}" />
+                      </StackPanel>
+                    </Button>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
 
               <TextBlock Text="{Binding DictionaryDetailSource}"
                          FontSize="11"
@@ -239,6 +307,8 @@
               </HyperlinkButton>
             </StackPanel>
           </ScrollViewer>
+          <TextBlock Grid.Row="1" IsVisible="{Binding DictionaryStorageError}" Text="{Binding DictionaryTexts.StorageError}"
+                     Margin="18,0,18,12" TextWrapping="Wrap" Foreground="{DynamicResource WarningBrush}" FontSize="12" />
         </Grid>
         </Border>
       </Border>
@@ -254,7 +324,7 @@
           <ListBox x:Name="EmojiCategoriesList" ItemsSource="{Binding Emoji.Categories}"
                    SelectedItem="{Binding Emoji.SelectedCategory, Mode=TwoWay}"
                    IsVisible="{Binding Emoji.ShowCategories}" Background="Transparent" BorderThickness="0"
-                   Padding="0,2,0,8" Focusable="False" SelectionChanged="OnEmojiSelectionChanged"
+                   Padding="0,2,0,8" Focusable="False" SelectionChanged="OnCandidateSelectionChanged"
                    PointerWheelChanged="OnEmojiCategoryPointerWheelChanged"
                    ScrollViewer.HorizontalScrollBarVisibility="Hidden" ScrollViewer.VerticalScrollBarVisibility="Disabled">
             <ListBox.ItemsPanel>
@@ -287,7 +357,7 @@
           <ListBox x:Name="EmojiCandidatesList" Grid.Row="2" MaxHeight="330" Padding="0" IsVisible="{Binding !Emoji.IsGrid}"
                    ItemsSource="{Binding Emoji.Candidates}" SelectedIndex="{Binding Emoji.SelectedIndex, Mode=TwoWay}"
                    Background="Transparent" BorderThickness="0" Focusable="False"
-                   SelectionChanged="OnEmojiSelectionChanged" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                   SelectionChanged="OnCandidateSelectionChanged" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
             <ListBox.Styles>
               <Style Selector="ListBoxItem">
                 <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -319,7 +389,7 @@
           <ListBox x:Name="EmojiGridList" Grid.Row="2" Height="250" Padding="6,0" IsVisible="{Binding Emoji.IsGrid}"
                    ItemsSource="{Binding Emoji.Candidates}" SelectedIndex="{Binding Emoji.SelectedIndex, Mode=TwoWay}"
                    Background="Transparent" BorderThickness="0" Focusable="False"
-                   SelectionChanged="OnEmojiSelectionChanged" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                   SelectionChanged="OnCandidateSelectionChanged" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
             <ListBox.ItemsPanel>
               <ItemsPanelTemplate><WrapPanel Width="600" HorizontalAlignment="Left" /></ItemsPanelTemplate>
             </ListBox.ItemsPanel>
@@ -362,7 +432,7 @@
       </Border>
     </Popup>
 
-    <!-- 长按 Tab 的模式轮盘：垂直快捷列表，松开 Tab 切换。 -->
+    <!-- 长按模式键或点击模式标签，使用键盘、鼠标或滚轮选择。 -->
     <Popup x:Name="ModeWheelPopup"
            IsOpen="{Binding IsModeWheelOpen}"
            PlacementTarget="{Binding ElementName=CapsuleBorder}"
@@ -390,6 +460,7 @@
                  Focusable="False">
           <ListBox.Styles>
             <Style Selector="ListBoxItem">
+              <Setter Property="Focusable" Value="False" />
               <Setter Property="HorizontalContentAlignment" Value="Stretch" />
               <Setter Property="Padding" Value="8,6" />
               <Setter Property="Margin" Value="0,1" />
@@ -407,9 +478,7 @@
           </ListBox.Styles>
           <ListBox.ItemTemplate>
             <DataTemplate x:DataType="modes:SearchMode">
-              <StackPanel Orientation="Horizontal"
-                          Spacing="8"
-                          PointerPressed="OnModeWheelItemPointerPressed">
+              <StackPanel Orientation="Horizontal" Spacing="8">
                 <ContentControl Width="13"
                                 Height="13"
                                 VerticalAlignment="Center"

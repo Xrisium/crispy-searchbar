@@ -23,9 +23,10 @@ This project has **no** intention of becoming an integrated or all-in-one search
 - **Quick summon**: stays resident in the system tray; press the hotkey (default `Alt+Space`) to bring up the search bar instantly.
 - **Launch at sign-in**: optionally start automatically after signing in to Windows and stay quietly in the system tray.
 - **Full-screen friendly**: by default the global shortcut stays inactive while the foreground app is full-screen, so games and videos are not interrupted; clicking the tray icon still opens the search bar.
-- **Mode switching**: tap the mode key (default `Tab`) to switch to the next search mode while keeping your input; hold the mode key to open the mode wheel and switch with `↑` / `↓` or the mouse wheel.
+- **Tab** keeps the query and moves to the next mode. **Shift+Tab** moves back. Hold the mode key or click the mode label to open the wheel. Navigate with the arrow keys or mouse wheel. Release the held key, press Enter or click to confirm. Esc cancels.
+- **Settings → Shortcuts** lets you assign optional global shortcuts for Web, Wikipedia, DeepSeek and Dictionary. Disabling a mode releases its shortcut. The tray menu shows which shortcut remains active after a conflict and offers a shortcut editor.
 - **Customizable modes**: users can enable or disable any search mode at any time from the settings panel, and drag modes to reorder them in the switcher wheel.
-- **Adjustable position**: the search bar appears centered on the primary screen by default; you can adjust its position offset in the settings panel. When the bar sits near the bottom of the screen, the candidates and the mode wheel flip upwards automatically.
+- **Settings → Appearance** lets you choose the primary display (default), the foreground window’s display or the pointer’s display. Offsets apply relative to the center of its work area. Popups open upward on the lower half of the screen.
 - **Follow System Theme**: Supports light/dark modes and can automatically switch according to the system theme.
 
 ## Supported search modes
@@ -35,7 +36,16 @@ This project has **no** intention of becoming an integrated or all-in-one search
 - **Ask DeepSeek**: ask your question in the [DeepSeek web app](https://chat.deepseek.com/) using the default browser. Requires a DeepSeek account and signing in beforehand in the browser.
 - **Dictionary**: English–Chinese and Chinese–English word lookup with real-time candidates as you type. Lookups run offline using [CC-CEDICT](https://www.mdbg.net/chinese/dictionary?page=cedict) (Chinese → English) and [ECDICT](https://github.com/skywind3000/ECDICT) (English → Chinese). The offline dictionary data ships with the app itself (embedded inside the executable), so no separate download is needed. You can download third-party dictionary sources yourself and configure them; the following dictionary formats are supported: `.txt` (CC-CEDICT text, or generic lines of "headword + tab + definition"), `.csv`, `.gz`/`.zip` archives, and [StarDict](https://en.wikipedia.org/wiki/StarDict) dictionaries (`.ifo`, with `.idx` and `.dict`/`.dict.dz` of the same base name beside it). The parsing direction is decided by whether you point it at the Chinese–English or the English–Chinese setting. The current version does not support dictionaries in additional languages yet.
 
+### Dictionary tips
+
+- Press Enter while results are loading to open the first match when it arrives. Editing the query, switching modes or hiding the bar cancels the request. Esc returns from an entry to the selected row. A second Esc hides the bar if enabled.
+- Select and copy definitions, headwords and phonetic transcriptions. Click a word form to look it up, for instance to jump from `went` to `go`. Click a spelling suggestion to apply it.
+- Save favorites from the detail view and clear the query to browse them. Optional history is off by default. Enable it in **Settings → Dictionary** to keep up to 50 recently opened headwords. Clear history from the empty search view or disable it to remove history and keep favorites. Both live in `%LOCALAPPDATA%\CrispySearchbar\dictionary-notebook.json`.
+- Each dictionary becomes available as soon as its background load finishes. Changing a dictionary path only reloads that direction. Disabling Dictionary or Emoji releases its index.
+
 ### Emoji mode
+
+**Win+.** opens Emoji temporarily and restores your previous mode on hide. Choosing a mode using Tab or the wheel keeps that mode selected.
 
 Choose List (default) or Grid under Settings → Appearance → Emoji candidate style. Grid browses all Emoji in nine categories plus Recent. Typing turns Recent into Results and selects it automatically; other categories show only matching results. With no history, the grid opens Smileys. Use ←/→ to move between Emoji, ↑/↓ to move by row, and Alt+←/→ to switch categories.
 
@@ -59,6 +69,8 @@ This app is designed as a self-contained, portable single `.exe` file. Download 
 Settings live in `%APPDATA%\CrispySearchbar\settings.json`. No configuration or history files are created beside the executable. Legacy settings are migrated automatically and archived in the configuration directory’s `backups` folder before removal.
 
 ## Building and manual review
+
+The [performance report (Chinese)](docs/dictionary-performance.md) covers memory, preload time, warm activation and dictionary searches, with instructions for repeating the comparison.
 
 Install the .NET 10 SDK, PowerShell 7 and Git, then run from the repository root:
 

@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Platform;
+using CrispySearchbar.Core.Configuration;
 using CrispySearchbar.Core.Localization;
 
 namespace CrispySearchbar.Platform;
@@ -11,6 +12,7 @@ public sealed class TrayIconService : IDisposable
     private readonly TrayIcon _trayIcon;
     private readonly NativeMenuItem _toggleItem;
     private readonly NativeMenuItem _settingsItem;
+    private readonly NativeMenuItem _hotkeysItem;
     private readonly NativeMenuItem _exitItem;
     private bool _disposed;
 
@@ -18,6 +20,7 @@ public sealed class TrayIconService : IDisposable
         AppStrings strings,
         Action toggleWindow,
         Action openSettings,
+        Action openShortcutSettings,
         Action exitApplication)
     {
         ArgumentNullException.ThrowIfNull(strings);
@@ -27,6 +30,10 @@ public sealed class TrayIconService : IDisposable
         var toggleItem = new NativeMenuItem(strings.ShowHideSearchBar);
         toggleItem.Click += (_, _) => toggleWindow();
         menu.Items.Add(toggleItem);
+
+        _hotkeysItem = new NativeMenuItem(strings.ChangeHotkeys);
+        _hotkeysItem.Click += (_, _) => openShortcutSettings();
+        menu.Items.Add(_hotkeysItem);
 
         var settingsItem = new NativeMenuItem(strings.OpenSettings);
         settingsItem.Click += (_, _) => openSettings();
@@ -56,12 +63,20 @@ public sealed class TrayIconService : IDisposable
         TrayIcon.SetIcons(Application.Current!, new TrayIcons { _trayIcon });
     }
 
-    /// <summary>界面语言切换后刷新托盘菜单文字。</summary>
-    public void UpdateStrings(AppStrings strings)
+    /// <summary>显示实际可用的快捷键，发生冲突时单击菜单直接定位到相应设置行。</summary>
+    public void UpdateStrings(AppStrings strings, ShortcutBinding? active, string warning)
     {
         ArgumentNullException.ThrowIfNull(strings);
 
-        _toggleItem.Header = strings.ShowHideSearchBar;
+        _toggleItem.Header = active is null
+            ? strings.ShowHideSearchBar
+            : $"{strings.ShowHideSearchBar}    {active.ToDisplayString()}";
+        _trayIcon.ToolTipText = string.IsNullOrEmpty(warning)
+            ? strings.TrayToolTip
+            : $"{strings.TrayToolTip}\n{warning}";
+        _hotkeysItem.Header = string.IsNullOrEmpty(warning)
+            ? strings.ChangeHotkeys
+            : $"{warning}  {strings.ChangeHotkeys}";
         _settingsItem.Header = strings.OpenSettings;
         _exitItem.Header = strings.Exit;
     }

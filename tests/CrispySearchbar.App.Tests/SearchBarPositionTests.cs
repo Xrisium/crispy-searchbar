@@ -18,6 +18,57 @@ namespace CrispySearchbar.Ui.Tests;
 /// </summary>
 public sealed class SearchBarPositionTests
 {
+    [Theory]
+    [InlineData("zh-Hans", SearchBarScreen.ForegroundWindow, "前台窗口所在屏幕")]
+    [InlineData("en", SearchBarScreen.MousePointer, "Pointer’s display")]
+    public void ScreenChoiceIsLocalizedAndPersists(string language, SearchBarScreen screen, string expectedLabel)
+    {
+        var directory = Directory.CreateTempSubdirectory("crispy-screen-");
+        try
+        {
+            var strings = TranslationCatalog.Default.Resolve(language);
+            var settings = new SettingsWindowViewModel(new AppSettings(), strings,
+                AppSettingsStore.GetSettingsFilePath(directory.FullName));
+            var field = Assert.IsType<ChoiceSettingFieldViewModel>(settings.Sections.SelectMany(s => s.Fields)
+                .Single(f => f.Definition.PropertyName == nameof(AppSettings.SearchBarScreen)));
+            Assert.Equal(SettingsSection.Appearance, field.Definition.Section);
+            Assert.Equal(SearchBarScreen.Primary, field.SelectedOption!.Value);
+            Assert.Equal(3, field.Options.Count);
+            Assert.Equal(expectedLabel, strings.SettingsTexts.OptionLabels[$"SearchBarScreen.{screen}"]);
+            field.SelectedOption = field.Options.Single(o => Equals(o.Value, screen));
+            Assert.True(settings.TrySave());
+            Assert.Equal(screen, AppSettingsStore.LoadOrDefault(directory.FullName).SearchBarScreen);
+            Assert.True(settings.TryResetConfiguration());
+            Assert.Equal(SearchBarScreen.Primary, AppSettingsStore.LoadOrDefault(directory.FullName).SearchBarScreen);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [AvaloniaTheory]
+    [InlineData(SearchBarScreen.ForegroundWindow)]
+    [InlineData(SearchBarScreen.MousePointer)]
+    public void SingleScreenFallsBackToPrimary(SearchBarScreen preference)
+    {
+        TestStyles.Ensure();
+        var window = CreateMainWindow();
+        try
+        {
+            window.ApplyConfiguration(ShortcutCatalog.Default, true, ScreenOffset.Default, preference);
+            window.ShowFromTray();
+            var screen = Assert.Single(window.Screens.All);
+            var size = WindowPixelSize(window, screen.Scaling);
+            Assert.Equal(CenteredIn(screen.WorkingArea, size), window.Position);
+        }
+        finally
+        {
+            window.AllowClose();
+            window.Close();
+        }
+    }
+
     [AvaloniaFact]
     public async Task SearchBarOffset_MovesWindowRelativeToCenteredDefault()
     {

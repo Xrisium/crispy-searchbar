@@ -38,6 +38,12 @@ public sealed class AppStrings
 
     public required string ShowHideSearchBar { get; init; }
 
+    public required string ChangeHotkeys { get; init; }
+
+    public required string HotkeyUnavailable { get; init; }
+
+    public required string HotkeyUsingPrevious { get; init; }
+
     public required string OpenSettings { get; init; }
 
     public required string Exit { get; init; }
@@ -47,6 +53,8 @@ public sealed class AppStrings
     public required string DictionaryEmptyHint { get; init; }
 
     public required string DictionaryWebDefinitionText { get; init; }
+
+    public required DictionaryTexts Dictionary { get; init; }
 
     public required string DictionaryLoadingHint { get; init; }
 

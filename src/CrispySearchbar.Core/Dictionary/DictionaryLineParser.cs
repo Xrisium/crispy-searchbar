@@ -14,6 +14,12 @@ public static class DictionaryLineParser
         TextReader reader,
         string cedictSourceName,
         string genericSourceName)
+        => Read(reader, cedictSourceName, genericSourceName).ToList();
+
+    internal static IEnumerable<DictionaryRecord> Read(
+        TextReader reader,
+        string cedictSourceName,
+        string genericSourceName)
     {
         ArgumentNullException.ThrowIfNull(reader);
 
@@ -30,14 +36,20 @@ public static class DictionaryLineParser
 
             if (CedictParser.TryParse(trimmed) is { } entry)
             {
-                records.Add(new DictionaryRecord(
+                var record = new DictionaryRecord(
                     entry.Simplified,
                     entry.Traditional,
                     entry.Pinyin,
                     Phonetic: null,
                     entry.Definitions,
                     Exchange: null,
-                    cedictSourceName));
+                    cedictSourceName);
+                // CC-CEDICT can be consumed immediately. After a generic row, preserve
+                // relative order until we know all its (possibly non-adjacent) senses.
+                if (genericIndex.Count == 0)
+                    yield return record;
+                else
+                    records.Add(record);
                 continue;
             }
 
@@ -78,6 +90,7 @@ public static class DictionaryLineParser
                 genericSourceName));
         }
 
-        return records;
+        foreach (var record in records)
+            yield return record;
     }
 }

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <DefineConstants Condition="'$(Legacy)' == 'true'">$(DefineConstants);LEGACY</DefineConstants>
+    <Snapshot Condition="'$(Snapshot)' == ''">../../src/CrispySearchbar/bin/Release/net10.0</Snapshot>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="CrispySearchbar" HintPath="$(Snapshot)/CrispySearchbar.dll" />
+    <Reference Include="CrispySearchbar.Core" HintPath="$(Snapshot)/CrispySearchbar.Core.dll" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.1.2" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.2" />
+    <PackageReference Include="Avalonia.Headless" Version="12.1.2" />
+  </ItemGroup>
+</Project>

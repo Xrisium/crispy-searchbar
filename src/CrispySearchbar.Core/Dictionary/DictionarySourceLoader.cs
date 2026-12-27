@@ -12,19 +12,29 @@ public static class DictionarySourceLoader
     public const string EcdictSourceName = "ECDICT";
 
     public static CedictIndex LoadChineseIndex(string filePath)
-        => CedictIndex.Build(LoadChineseEntries(filePath));
+        => LoadChineseIndex(filePath, default);
+
+    public static CedictIndex LoadChineseIndex(string filePath, CancellationToken token)
+        => CedictIndex.Build(ReadFile(filePath, token).Select(DictionaryRecordMapper.ToDictionaryEntry));
 
     public static EcdictIndex LoadEnglishIndex(string filePath)
-        => EcdictIndex.Build(LoadEnglishEntries(filePath));
+        => LoadEnglishIndex(filePath, default);
+
+    public static EcdictIndex LoadEnglishIndex(string filePath, CancellationToken token)
+        => EcdictIndex.Build(ReadFile(filePath, token).Select(DictionaryRecordMapper.ToEcdictEntry));
 
     public static IReadOnlyList<DictionaryEntry> LoadChineseEntries(string filePath)
-        => LoadRecords(filePath).Select(DictionaryRecordMapper.ToDictionaryEntry).ToList();
+        => ReadFile(filePath).Select(DictionaryRecordMapper.ToDictionaryEntry).ToList();
 
     public static IReadOnlyList<EcdictEntry> LoadEnglishEntries(string filePath)
-        => LoadRecords(filePath).Select(DictionaryRecordMapper.ToEcdictEntry).ToList();
+        => ReadFile(filePath).Select(DictionaryRecordMapper.ToEcdictEntry).ToList();
 
     public static IReadOnlyList<DictionaryRecord> LoadRecords(string filePath)
+        => ReadFile(filePath).ToList();
+
+    private static IEnumerable<DictionaryRecord> ReadFile(string filePath, CancellationToken token = default)
     {
+        token.ThrowIfCancellationRequested();
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
 
         if (DictionaryFileFormatDetector.Detect(filePath) == DictionaryFileFormat.StarDict)
@@ -35,16 +45,20 @@ public static class DictionarySourceLoader
                     $"StarDict 词典不支持压缩包，请直接选择 .ifo 文件：{filePath}");
             }
 
-            return StarDictDictionaryLoader.BuildRecords(filePath);
+            foreach (var record in StarDictDictionaryLoader.BuildRecords(filePath))
+            {
+                token.ThrowIfCancellationRequested();
+                yield return record;
+            }
+            yield break;
         }
 
         using var source = DictionaryTextSource.Open(filePath);
-        return source.Format == DictionaryFileFormat.Csv
-            ? DictionaryCsvParser.Parse(
-                source.Reader,
-                CcCedictSourceName,
-                EcdictSourceName)
-            : DictionaryLineParser.Parse(source.Reader, CcCedictSourceName, source.SourceName);
+        foreach (var record in ReadSource(source))
+        {
+            token.ThrowIfCancellationRequested();
+            yield return record;
+        }
     }
 
     /// <summary>
@@ -55,21 +69,29 @@ public static class DictionarySourceLoader
         Stream gzipStream,
         DictionaryFileFormat format,
         string sourceName)
-        => CedictIndex.Build(LoadChineseEntries(gzipStream, format, sourceName));
+        => LoadChineseIndex(gzipStream, format, sourceName, default);
+
+    public static CedictIndex LoadChineseIndex(Stream gzipStream, DictionaryFileFormat format,
+        string sourceName, CancellationToken token)
+        => CedictIndex.Build(ReadCompressed(gzipStream, format, sourceName, token).Select(DictionaryRecordMapper.ToDictionaryEntry));
 
     /// <summary>从 gzip 流（内置词典的嵌入资源）加载英 → 汉索引。</summary>
     public static EcdictIndex LoadEnglishIndex(
         Stream gzipStream,
         DictionaryFileFormat format,
         string sourceName)
-        => EcdictIndex.Build(LoadEnglishEntries(gzipStream, format, sourceName));
+        => LoadEnglishIndex(gzipStream, format, sourceName, default);
+
+    public static EcdictIndex LoadEnglishIndex(Stream gzipStream, DictionaryFileFormat format,
+        string sourceName, CancellationToken token)
+        => EcdictIndex.Build(ReadCompressed(gzipStream, format, sourceName, token).Select(DictionaryRecordMapper.ToEcdictEntry));
 
     /// <summary>从 gzip 流加载汉英词条。</summary>
     public static IReadOnlyList<DictionaryEntry> LoadChineseEntries(
         Stream gzipStream,
         DictionaryFileFormat format,
         string sourceName)
-        => LoadRecords(gzipStream, format, sourceName)
+        => ReadCompressed(gzipStream, format, sourceName)
             .Select(DictionaryRecordMapper.ToDictionaryEntry)
             .ToList();
 
@@ -78,7 +100,7 @@ public static class DictionarySourceLoader
         Stream gzipStream,
         DictionaryFileFormat format,
         string sourceName)
-        => LoadRecords(gzipStream, format, sourceName)
+        => ReadCompressed(gzipStream, format, sourceName)
             .Select(DictionaryRecordMapper.ToEcdictEntry)
             .ToList();
 
@@ -87,16 +109,24 @@ public static class DictionarySourceLoader
         Stream gzipStream,
         DictionaryFileFormat format,
         string sourceName)
+        => ReadCompressed(gzipStream, format, sourceName).ToList();
+
+    private static IEnumerable<DictionaryRecord> ReadCompressed(
+        Stream gzipStream, DictionaryFileFormat format, string sourceName, CancellationToken token = default)
     {
         ArgumentNullException.ThrowIfNull(gzipStream);
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceName);
 
         using var source = DictionaryTextSource.OpenGzip(gzipStream, format, sourceName);
-        return source.Format == DictionaryFileFormat.Csv
-            ? DictionaryCsvParser.Parse(
-                source.Reader,
-                CcCedictSourceName,
-                EcdictSourceName)
-            : DictionaryLineParser.Parse(source.Reader, CcCedictSourceName, source.SourceName);
+        foreach (var record in ReadSource(source))
+        {
+            token.ThrowIfCancellationRequested();
+            yield return record;
+        }
     }
+
+    private static IEnumerable<DictionaryRecord> ReadSource(DictionaryTextSource source)
+        => source.Format == DictionaryFileFormat.Csv
+            ? DictionaryCsvParser.Read(source.Reader, CcCedictSourceName, EcdictSourceName)
+            : DictionaryLineParser.Read(source.Reader, CcCedictSourceName, source.SourceName);
 }

@@ -18,10 +18,15 @@ public static class DictionaryCsvParser
         TextReader reader,
         string cedictSourceName,
         string ecdictSourceName)
+        => Read(reader, cedictSourceName, ecdictSourceName).ToList();
+
+    internal static IEnumerable<DictionaryRecord> Read(
+        TextReader reader,
+        string cedictSourceName,
+        string ecdictSourceName)
     {
         ArgumentNullException.ThrowIfNull(reader);
 
-        var records = new List<DictionaryRecord>();
         var columns = new Dictionary<string, int>(StringComparer.Ordinal);
         CsvDialect? dialect = null;
         var isHeader = true;
@@ -50,11 +55,9 @@ public static class DictionaryCsvParser
             };
             if (record is not null)
             {
-                records.Add(record);
+                yield return record;
             }
         }
-
-        return records;
     }
 
     private static CsvDialect ResolveDialect(IReadOnlyDictionary<string, int> columns)
@@ -162,13 +165,16 @@ public static class DictionaryCsvParser
         return trimmed.Length == 0 ? null : trimmed;
     }
 
-    private static IReadOnlyList<string> BuildSenses(string? text)
+    internal static IReadOnlyList<string> BuildSenses(string? text)
     {
         if (string.IsNullOrWhiteSpace(text))
         {
             return [];
         }
 
+        // The upstream CSV uses literal backslash escapes as well as quoted multiline fields.
+        if (text.Contains('\\'))
+            text = text.Replace("\\r\\n", "\n").Replace("\\n", "\n");
         var senses = text.Split(
             ['\r', '\n'],
             StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);

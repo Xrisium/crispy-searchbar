@@ -2,181 +2,70 @@ using System.Text;
 
 namespace CrispySearchbar.Core.Dictionary;
 
-/// <summary>
-/// ECDICT（英→汉）不可变内存索引：按英文词头排序，
-/// 支持精确、前缀与子串补位查询。
-/// </summary>
 public sealed class EcdictIndex
 {
-    private const int MaxRawCandidatesPerQuery = 800;
+    private readonly HeadwordIndex _words;
+    public int Count => Entries.Count;
+    public IReadOnlyList<EcdictEntry> Entries { get; }
+    public static EcdictIndex Empty { get; } = new([]);
 
-    private readonly EcdictEntry[] _entries;
-    private readonly WordRef[] _wordRefs;
-    private readonly Dictionary<string, int[]> _exactWords;
-
-    private EcdictIndex(
-        EcdictEntry[] entries,
-        WordRef[] wordRefs,
-        Dictionary<string, int[]> exactWords)
+    private EcdictIndex(IEnumerable<EcdictEntry> entries)
     {
-        _entries = entries;
-        _wordRefs = wordRefs;
-        _exactWords = exactWords;
+        var words = new HeadwordIndex.Builder();
+        Entries = new PackedEntries<EcdictEntry>(entries, item => item.Source,
+            static (writer, entry) =>
+            {
+                writer.Write(entry.Word);
+                PackedFields.WriteOptional(writer, entry.Phonetic);
+                PackedFields.WriteList(writer, entry.Senses);
+                PackedFields.WriteOptional(writer, entry.Exchange);
+            },
+            static (reader, source) => new EcdictEntry(reader.ReadString(), PackedFields.ReadOptional(reader),
+                PackedFields.ReadList(reader), PackedFields.ReadOptional(reader)) { Source = source },
+            (item, row) => words.Add(NormalizeLatinText(item.Word), row));
+        _words = words.Build();
     }
-
-    public int Count => _entries.Length;
-
-    public IReadOnlyList<EcdictEntry> Entries => _entries;
-
-    public static EcdictIndex Empty { get; } = new(
-        [],
-        [],
-        new Dictionary<string, int[]>());
 
     public static EcdictIndex Build(IEnumerable<EcdictEntry> entries)
     {
         ArgumentNullException.ThrowIfNull(entries);
-
-        var entryList = entries
-            .Where(entry => entry is not null
-                && !string.IsNullOrWhiteSpace(entry.Word)
-                && entry.Senses.Count > 0)
-            .ToArray();
-        if (entryList.Length == 0)
-        {
-            return Empty;
-        }
-
-        var wordRefs = new List<WordRef>(entryList.Length);
-        var exactBuckets = new Dictionary<string, List<int>>(StringComparer.Ordinal);
-        for (var entryIndex = 0; entryIndex < entryList.Length; entryIndex++)
-        {
-            var normalized = NormalizeLatinText(entryList[entryIndex].Word);
-            if (normalized.Length == 0)
-            {
-                continue;
-            }
-
-            wordRefs.Add(new WordRef(normalized, entryIndex));
-            if (!exactBuckets.TryGetValue(normalized, out var bucket))
-            {
-                bucket = [];
-                exactBuckets.Add(normalized, bucket);
-            }
-
-            bucket.Add(entryIndex);
-        }
-
-        wordRefs.Sort(static (left, right) =>
-        {
-            var byWord = string.CompareOrdinal(left.Normalized, right.Normalized);
-            return byWord != 0 ? byWord : left.Entry.CompareTo(right.Entry);
-        });
-
-        var exactWords = exactBuckets.ToDictionary(
-            pair => pair.Key,
-            pair => pair.Value.ToArray(),
-            StringComparer.Ordinal);
-
-        return new EcdictIndex(entryList, wordRefs.ToArray(), exactWords);
+        return new EcdictIndex(entries.Where(entry => entry is not null
+            && !string.IsNullOrWhiteSpace(entry.Word) && entry.Senses.Count > 0));
     }
 
-    /// <summary>
-    /// 英文查询（英→汉）：英文词头精确 &gt; 前缀 &gt; 词内子串补位。
-    /// 英文大小写与结尾标点不影响匹配。
-    /// </summary>
     public IReadOnlyList<EcdictEntry> Search(string? rawQuery, int maxResults = 12)
-    {
-        if (string.IsNullOrWhiteSpace(rawQuery) || maxResults <= 0)
-        {
-            return [];
-        }
+        => Search(rawQuery, maxResults, default);
 
+    public IReadOnlyList<EcdictEntry> Search(string? rawQuery, int maxResults,
+        CancellationToken cancellationToken, bool includeSubstrings = true)
+        => _words.Search(Entries, NormalizeLatinText(rawQuery ?? ""), maxResults, false,
+            cancellationToken, includeSubstrings);
+
+    /// <summary>Bounded one-edit suggestions. No extra corpus, full scan or automatic replacement.</summary>
+    public IReadOnlyList<EcdictEntry> Suggest(string? rawQuery, int maxResults = 3,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (rawQuery is null || rawQuery.Length > 40 || maxResults <= 0)
+            return [];
         var query = NormalizeLatinText(rawQuery);
-        if (query.Length == 0)
-        {
+        if (query.Length is < 4 or > 24 || query.Any(c => c is < 'a' or > 'z'))
             return [];
-        }
+        var word = Encoding.ASCII.GetBytes(query);
+        if (_words.Exact(word) >= 0)
+            return [];
 
-        var seen = new HashSet<int>();
-        var results = new List<ScoredEntry>(MaxRawCandidatesPerQuery);
-
-        // 精确命中英文词头（可能同词形多个条目）。
-        if (_exactWords.TryGetValue(query, out var exactEntries))
+        var hits = new List<int>();
+        foreach (var variant in SpellingEdits.Generate(word))
         {
-            foreach (var entryIndex in exactEntries)
-            {
-                if (results.Count >= MaxRawCandidatesPerQuery)
-                {
-                    break;
-                }
-
-                if (seen.Add(entryIndex))
-                {
-                    results.Add(new ScoredEntry(entryIndex, 0));
-                }
-            }
+            cancellationToken.ThrowIfCancellationRequested();
+            var row = _words.Exact(variant.Span);
+            if (row >= 0 && !hits.Contains(row))
+                hits.Add(row);
+            if (hits.Count >= maxResults)
+                break;
         }
-
-        // 前缀命中：apple → apple/applepie/Apple Inc. 等。
-        if (results.Count < MaxRawCandidatesPerQuery)
-        {
-            var lower = LowerBound(_wordRefs, query);
-            for (var i = lower;
-                 i < _wordRefs.Length && results.Count < MaxRawCandidatesPerQuery;
-                 i++)
-            {
-                var wordRef = _wordRefs[i];
-                if (!wordRef.Normalized.StartsWith(query, StringComparison.Ordinal))
-                {
-                    break;
-                }
-
-                if (seen.Add(wordRef.Entry))
-                {
-                    results.Add(new ScoredEntry(wordRef.Entry, 1));
-                }
-            }
-        }
-
-        // 子串补位：仅在结果不足时扫描，避免常见输入被噪声词淹没。
-        if (results.Count < maxResults)
-        {
-            for (var i = 0; i < _wordRefs.Length && results.Count < maxResults; i++)
-            {
-                var wordRef = _wordRefs[i];
-                if (seen.Contains(wordRef.Entry))
-                {
-                    continue;
-                }
-
-                if (wordRef.Normalized.Contains(query, StringComparison.Ordinal))
-                {
-                    results.Add(new ScoredEntry(wordRef.Entry, 2));
-                    seen.Add(wordRef.Entry);
-                }
-            }
-        }
-
-        return Resolve(results, maxResults);
-    }
-
-    private IReadOnlyList<EcdictEntry> Resolve(List<ScoredEntry> scored, int maxResults)
-    {
-        scored.Sort(static (left, right) =>
-        {
-            var byScore = left.Score.CompareTo(right.Score);
-            return byScore != 0 ? byScore : left.Entry.CompareTo(right.Entry);
-        });
-
-        var count = Math.Min(scored.Count, maxResults);
-        var entries = new EcdictEntry[count];
-        for (var i = 0; i < count; i++)
-        {
-            entries[i] = _entries[scored[i].Entry];
-        }
-
-        return entries;
+        return hits.Select(row => Entries[row]).ToArray();
     }
 
     private static string NormalizeLatinText(string text)
@@ -207,28 +96,4 @@ public sealed class EcdictIndex
 
         return builder.ToString().TrimEnd();
     }
-
-    private static int LowerBound(WordRef[] items, string value)
-    {
-        var low = 0;
-        var high = items.Length;
-        while (low < high)
-        {
-            var middle = low + ((high - low) / 2);
-            if (string.CompareOrdinal(items[middle].Normalized, value) < 0)
-            {
-                low = middle + 1;
-            }
-            else
-            {
-                high = middle;
-            }
-        }
-
-        return low;
-    }
-
-    private readonly record struct WordRef(string Normalized, int Entry);
-
-    private readonly record struct ScoredEntry(int Entry, int Score);
 }

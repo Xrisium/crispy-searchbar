@@ -43,10 +43,11 @@ public sealed partial class SettingsWindow : Window
     }
 
     public SettingsWindow(
-        Func<string, bool>? globalShortcutProbe,
+        Func<ShortcutAction, string, bool>? globalShortcutProbe,
         Func<string, bool>? isCurrentGlobalShortcut,
         Func<bool, bool>? startupRegistrationUpdater = null,
-        string? configurationDirectory = null)
+        string? configurationDirectory = null,
+        Func<ShortcutAction, string, string?>? hotkeyWarning = null)
     {
         InitializeComponent();
 
@@ -67,7 +68,8 @@ public sealed partial class SettingsWindow : Window
             AppSettingsStore.GetSettingsFilePath(configurationDirectory),
             globalShortcutProbe,
             isCurrentGlobalShortcut,
-            startupRegistrationUpdater);
+            startupRegistrationUpdater,
+            hotkeyWarning);
         viewModel.Saved += OnViewModelSaved;
         viewModel.PropertyChanged += OnViewModelPropertyChanged;
         viewModel.ValidationFailed += OnValidationFailed;
@@ -87,6 +89,31 @@ public sealed partial class SettingsWindow : Window
     public event EventHandler<AppSettings>? SettingsSaved;
 
     private SettingsWindowViewModel ViewModel => (SettingsWindowViewModel)DataContext!;
+
+    internal void ShowShortcut(ShortcutAction action)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (!IsVisible)
+                return;
+            var section = ViewModel.Sections.Single(s => s.Section == SettingsSection.Shortcuts);
+            CategoryNav.SelectedItem = section;
+            var field = section.Fields.OfType<ShortcutSettingFieldViewModel>().Single(f => f.Action == action);
+            ScrollSettingFieldIntoView(field);
+        }, DispatcherPriority.Loaded);
+    }
+
+    internal bool TryCaptureGlobalShortcut(ShortcutBinding binding)
+    {
+        if (!IsActive || _recordingShortcutField is not { } field)
+            return false;
+        if (field.TrySetCaptured(binding.ToStorageString()))
+        {
+            CancelShortcutRecording();
+            ViewModel.RevalidateShortcuts();
+        }
+        return true;
+    }
 
     /// <summary>App 应用配置后用它把窗口刷新成磁盘上的新文件与新语言。</summary>
     public void ReloadFromConfiguration(AppSettings settings, AppStrings strings)
